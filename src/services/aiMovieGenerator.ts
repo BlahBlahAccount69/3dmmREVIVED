@@ -391,9 +391,107 @@ function resolveActionNameAtFrame(
 }
 
 function lerpAngle(a: number, b: number, t: number): number {
-  let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
-  if (diff < -Math.PI) diff += Math.PI * 2;
+  const TAU = Math.PI * 2;
+  const diff = ((((b - a + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
   return a + diff * t;
+}
+
+function lerpRotation(a: number, b: number, t: number): number {
+  // Preserve deliberate multi-quarter / full-turn animated spins (e.g. 0 -> 6.28) instead of taking 0-deg shortcut
+  if (Math.abs(b - a) > Math.PI * 1.5) {
+    return a + (b - a) * t;
+  }
+  return lerpAngle(a, b, t);
+}
+
+function angleDiffRad(a: number, b: number): number {
+  const TAU = Math.PI * 2;
+  return ((((b - a + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
+}
+
+function isDirectionalVehicleProp(name?: string): boolean {
+  return /^(?:car|police car|taxi|ambulance|airplane|spaceship)$/i.test((name || '').trim());
+}
+
+const LAZY_CUBE_REAL_PROP_RULES: Array<{ re: RegExp; target: string }> = [
+  { re: /\b(?:spaceship|ufo|saucer|starship|shuttle)\b/i, target: 'Spaceship' },
+  { re: /\b(?:rocket|missile)\b/i, target: 'Rocket' },
+  { re: /\b(?:airplane|aeroplane|aircraft|biplane|airliner|jet)\b/i, target: 'Airplane' },
+  { re: /\b(?:police\s*car|cop\s*car|squad\s*car|patrol\s*car)\b/i, target: 'Police car' },
+  { re: /\b(?:ambulance|paramedic|medic\s*van)\b/i, target: 'Ambulance' },
+  { re: /\b(?:taxi|cab)\b/i, target: 'Taxi' },
+  { re: /\b(?:car|automobile|sedan|jeep|truck|van|vehicle|buggy|kart|racecar)\b/i, target: 'Car' },
+  { re: /\b(?:hot\s*air\s*balloon|balloon)\b/i, target: 'Balloon' },
+  { re: /\bparachute\b/i, target: 'Parachute' },
+  { re: /\b(?:treasure\s*chest|treasure|chest)\b/i, target: 'Treasure chest' },
+  { re: /\b(?:safe|bank\s*vault|vault)\b/i, target: 'Safe' },
+  { re: /\b(?:coffin|casket|sarcophagus)\b/i, target: 'Coffin' },
+  { re: /\b(?:tent|campsite|teepee|pavilion)\b/i, target: 'Tent' },
+  { re: /\btotem\b/i, target: 'Totem pole 1' },
+  { re: /\b(?:earth|planet\s*earth|world\s*globe)\b/i, target: 'Earth' },
+  { re: /\b(?:explosion|explosio|fireball|blast|boom|detonation)\b/i, target: 'Explosio' },
+];
+
+const LAZY_CUBE_GEOMETRY_EXCLUSION_RE =
+  /\b(?:wall|floor|ground|deck|ceiling|roof|desk|table|counter|shelf|cabinet|bookcase|monitor|screen|tv|television|keyboard|tower|pc|computer|panel|sign|board|door|window|wall\b|slab|platform|stage|step|stair|beam|frame|box|crate|house|room|building|sofa|couch|bed|chair|bench)\b/i;
+
+export function upgradeLazyCubeProps(
+  rawScenes: AiMoviePlan['scenes'],
+  catalogProps: CatalogPropItem[]
+): void {
+  if (!Array.isArray(rawScenes) || catalogProps.length === 0) return;
+  const hasProp = (target: string) =>
+    catalogProps.some((p) => p.name.trim().toLowerCase() === target.toLowerCase());
+
+  for (const sp of rawScenes) {
+    const props = sp.props || [];
+    for (const pp of props) {
+      const baseLow = (pp.name || '').trim().toLowerCase();
+      const custom = (pp.customName || '').trim();
+      if (baseLow !== 'cube' || !custom) continue;
+
+      // 1) Upgrade standalone Cube named after a real 3DMM prop (Car, Spaceship, Chest, Rocket, etc.)
+      let upgradedRealProp: string | null = null;
+      for (const rule of LAZY_CUBE_REAL_PROP_RULES) {
+        if (rule.re.test(custom) && hasProp(rule.target)) {
+          upgradedRealProp = rule.target;
+          break;
+        }
+      }
+
+      if (upgradedRealProp && (!LAZY_CUBE_GEOMETRY_EXCLUSION_RE.test(custom) || /\b(?:car|rocket|spaceship|airplane|chest|safe|coffin|tent|balloon|earth|explosion)\b/i.test(custom))) {
+        pp.name = upgradedRealProp;
+        if (upgradedRealProp !== 'Explosio') {
+          delete pp.colorHex;
+          for (const kf of pp.keyframes || []) {
+            delete kf.colorHex;
+            // Reset distorted flat/elongated placeholder cube stretch onto real 3DMM prop mesh
+            if (
+              (kf.scaleX !== undefined && (kf.scaleX > 2.2 || kf.scaleX < 0.35)) ||
+              (kf.scaleY !== undefined && (kf.scaleY > 2.2 || kf.scaleY < 0.35)) ||
+              (kf.scaleZ !== undefined && (kf.scaleZ > 2.2 || kf.scaleZ < 0.35))
+            ) {
+              kf.scaleX = 1;
+              kf.scaleY = 1;
+              kf.scaleZ = 1;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (LAZY_CUBE_GEOMETRY_EXCLUSION_RE.test(custom)) continue;
+
+      // 2) Upgrade obvious round / ring / cylindrical lone Cubes into Sphere / Torus / Cylinder
+      if (/\b(?:sphere|ball|orb|planet|moon|sun|boulder|rock|bubble|dome|globe|head|apple|orange)\b/i.test(custom) && hasProp('Sphere')) {
+        pp.name = 'Sphere';
+      } else if (/\b(?:torus|ring|halo|donut|doughnut|wheel|tire|portal|hoop|wreath|crown|life\s*preserver)\b/i.test(custom) && hasProp('Torus')) {
+        pp.name = 'Torus';
+      } else if (/\b(?:cylinder|pillar|column|pole|pipe|barrel|log|tree\s*trunk|trunk|chimney|tube|rod|bottle|can|cup|mug|drum|cannon|telescope)\b/i.test(custom) && hasProp('Cylinder')) {
+        pp.name = 'Cylinder';
+      }
+    }
+  }
 }
 
 export function buildEntityKeyframes(
@@ -672,27 +770,51 @@ export function buildEntityKeyframes(
     const isJumping = opts.isActor && /jump|hop/i.test(activeAct);
     const isBackwards = opts.isActor && /walk backwards/i.test(activeAct);
     const isLocomotion = /walk|run|sneak|crawl|fly/i.test(activeAct);
+    const rotChanged =
+      Math.abs(p1.rotY - p0.rotY) > 0.04 ||
+      Math.abs((p1.rotX ?? 0) - (p0.rotX ?? 0)) > 0.04 ||
+      Math.abs((p1.rotZ ?? 0) - (p0.rotZ ?? 0)) > 0.04;
+    const scaleChanged =
+      Math.abs((p1.scaleX ?? 1) - (p0.scaleX ?? 1)) > 0.03 ||
+      Math.abs((p1.scaleY ?? 1) - (p0.scaleY ?? 1)) > 0.03 ||
+      Math.abs((p1.scaleZ ?? 1) - (p0.scaleZ ?? 1)) > 0.03;
+    const colorChanged = allowColor && (p0.color || '') !== (p1.color || '');
     const isMoving = horizDist > 0.25 || Math.abs(dy) > 0.25 || isJumping;
-    if (!isMoving) continue;
+    if (!isMoving && !rotChanged && !scaleChanged && !colorChanged) continue;
 
     const travelYaw =
       horizDist > 0.25 ? (isBackwards ? Math.atan2(-dx, -dz) : Math.atan2(dx, dz)) : p0.rotY;
 
-    // Aim depart keyframe f0 in the travel direction so actor walks where they go from frame 1 of the move
-    if (opts.isActor && isLocomotion && horizDist > 0.25) {
+    const shouldFaceVehicleTravel =
+      !opts.isActor &&
+      isDirectionalVehicleProp(opts.entityName) &&
+      horizDist > 0.4 &&
+      Math.abs(p0.rotY) < 0.08 &&
+      Math.abs(p1.rotY) < 0.08;
+
+    const shouldAutoFaceTravel =
+      horizDist > 0.25 &&
+      ((opts.isActor && (isLocomotion || isJumping || (Math.abs(p0.rotY) < 0.08 && Math.abs(p1.rotY) < 0.08))) ||
+        shouldFaceVehicleTravel);
+
+    // Aim depart keyframe f0 in the travel direction so actor/vehicle faces where it goes from frame 1
+    if (shouldAutoFaceTravel) {
       densified[f0] = { ...p0, rotY: Number(travelYaw.toFixed(3)) };
     }
 
-    // Avoid sudden snap back to facing camera (0) right at arrival unless transitioning into a later directional move
+    // Preserve travel direction on arrival f1 when p1 was left at default 0 and isn't intentionally facing camera
+    const hasLaterTurn = i + 2 < anchorFrames.length && dist3DApprox(p1, kfs[anchorFrames[i + 2]]) < 0.35;
     if (
-      opts.isActor &&
-      isLocomotion &&
-      horizDist > 0.25 &&
-      Math.abs(travelYaw) > 0.45 &&
-      Math.abs(p1.rotY) < 0.05
+      shouldAutoFaceTravel &&
+      Math.abs(travelYaw) > 0.35 &&
+      Math.abs(p1.rotY) < 0.05 &&
+      (!hasLaterTurn ? Math.abs(angleDiffRad(p1.rotY, travelYaw)) > 0.35 : true)
     ) {
       densified[f1] = { ...p1, rotY: Number(travelYaw.toFixed(3)) };
     }
+
+    const p0Eff = densified[f0] || p0;
+    const p1Eff = densified[f1] || p1;
 
     for (let f = f0 + 1; f < f1; f++) {
       if (densified[f]) continue;
@@ -702,16 +824,15 @@ export function buildEntityKeyframes(
         x: Number((p0.x + dx * t).toFixed(3)),
         y: Number((p0.y + dy * t + arcY).toFixed(3)),
         z: Number((p0.z + dz * t).toFixed(3)),
-        rotY:
-          horizDist > 0.25 && isLocomotion
-            ? Number(travelYaw.toFixed(3))
-            : Number(lerpAngle(p0.rotY, p1.rotY, t).toFixed(3)),
+        rotY: shouldAutoFaceTravel
+          ? Number(lerpRotation(p0Eff.rotY, p1Eff.rotY, t).toFixed(3))
+          : Number(lerpRotation(p0.rotY, p1.rotY, t).toFixed(3)),
       };
       if (p0.rotX !== undefined || p1.rotX !== undefined) {
-        entry.rotX = Number(lerpAngle(p0.rotX ?? 0, p1.rotX ?? 0, t).toFixed(3));
+        entry.rotX = Number(lerpRotation(p0.rotX ?? 0, p1.rotX ?? 0, t).toFixed(3));
       }
       if (p0.rotZ !== undefined || p1.rotZ !== undefined) {
-        entry.rotZ = Number(lerpAngle(p0.rotZ ?? 0, p1.rotZ ?? 0, t).toFixed(3));
+        entry.rotZ = Number(lerpRotation(p0.rotZ ?? 0, p1.rotZ ?? 0, t).toFixed(3));
       }
       const sx = (p0.scaleX ?? 1) + ((p1.scaleX ?? 1) - (p0.scaleX ?? 1)) * t;
       const sy = (p0.scaleY ?? 1) + ((p1.scaleY ?? 1) - (p0.scaleY ?? 1)) * t;
@@ -727,6 +848,11 @@ export function buildEntityKeyframes(
   }
 
   return densified;
+}
+
+function dist3DApprox(a?: KeyframePosition, b?: KeyframePosition): number {
+  if (!a || !b) return Infinity;
+  return Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
 }
 
 function rectForPlacement(placement?: string, isScrolling?: boolean) {
@@ -948,8 +1074,8 @@ function pickCuratedSounds(prompt: string, soundCatalog: CatalogSoundItem[]): Ca
 
 export function diversifyAiMovieBlocking(rawScenes: AiMoviePlan['scenes'], prompt: string): void {
   if (!Array.isArray(rawScenes) || rawScenes.length === 0) return;
-  const userRequestedRight =
-    /\b(to the right|go right|move right|walk right|run right|walking right|running right|moving right|head right|facing right|from left to right|left-to-right)\b/i.test(
+  const userRequestedDirection =
+    /\b(to the right|go right|move right|walk right|run right|from left to right|left-to-right|to the left|go left|move left|walk left|run left|from right to left|right-to-left|walk forward|go forward|move forward|walk backward|walk backwards|go backward)\b/i.test(
       prompt || ''
     );
 
@@ -968,6 +1094,8 @@ export function diversifyAiMovieBlocking(rawScenes: AiMoviePlan['scenes'], promp
       lastMoveIdx: number;
       horiz: number;
       isRightward: boolean;
+      isPureCardinal: boolean;
+      dirBucket: number;
     };
 
     const metrics: ActorMetric[] = [];
@@ -994,24 +1122,32 @@ export function diversifyAiMovieBlocking(rawScenes: AiMoviePlan['scenes'], promp
       const horiz = Math.hypot(dxTotal, dzTotal);
       const isRightward =
         horiz > 1.8 && dxTotal > 1.5 && Math.abs(dzTotal) <= Math.max(2.2, dxTotal * 0.45);
-      metrics.push({ ap, kfs, firstIdx, lastMoveIdx, horiz, isRightward });
+      const isPureCardinal =
+        horiz > 1.8 &&
+        (Math.abs(dzTotal) <= Math.max(1.1, Math.abs(dxTotal) * 0.22) ||
+          Math.abs(dxTotal) <= Math.max(1.1, Math.abs(dzTotal) * 0.22));
+      const ang = Math.atan2(dxTotal, dzTotal);
+      const dirBucket = ((Math.round((ang / Math.PI) * 4) % 8) + 8) % 8;
+      metrics.push({ ap, kfs, firstIdx, lastMoveIdx, horiz, isRightward, isPureCardinal, dirBucket });
     }
 
-    if (!userRequestedRight) {
+    if (!userRequestedDirection) {
       const moving = metrics.filter((m) => m.horiz > 1.8);
       const rightward = moving.filter((m) => m.isRightward);
-      const stationary = metrics.filter((m) => m.horiz <= 0.6);
+      const distinctBuckets = new Set(moving.map((m) => m.dirBucket)).size;
+      const allMonotonousCardinal =
+        moving.length >= 2 &&
+        moving.every((m) => m.isPureCardinal) &&
+        distinctBuckets <= 1;
 
-      if (moving.length > 0 && rightward.length >= Math.ceil(moving.length * 0.6)) {
+      if (moving.length > 0 && (rightward.length >= Math.ceil(moving.length * 0.6) || allMonotonousCardinal)) {
         const sceneHash = Math.abs(
           (sp.sceneName || '')
             .split('')
             .reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0, 0) +
-            sIdx * 3
+            sIdx * 5
         );
-        const mode = ((sceneHash % 4) + sIdx) % 4;
-
-        // If 1 actor walks toward a stationary actor, pivot around the destination so interaction stays aligned
+        const stationary = metrics.filter((m) => m.horiz <= 0.6);
         const anchorToDest = moving.length === 1 && stationary.length >= 1;
         let cx = 0;
         let cz = -1.2;
@@ -1036,50 +1172,45 @@ export function diversifyAiMovieBlocking(rawScenes: AiMoviePlan['scenes'], promp
           }
         }
 
-        const transformPoint = (x: number, z: number) => {
-          const rx = x - cx;
-          const rz = z - cz;
-          let nx = x;
-          let nz = z;
-          if (mode === 0) {
-            // Right-to-Left cross with subtle depth slant
-            nx = cx - rx;
-            nz = cz + rz + rx * 0.14;
-          } else if (mode === 1) {
-            // Back-to-Front Diagonal Approach (+72 deg)
-            nx = cx + rx * 0.31 - rz * 0.95;
-            nz = (anchorToDest ? cz : -1.4) + (rx * 0.95 + rz * 0.31) * 0.72;
-          } else if (mode === 2) {
-            // Front-to-Back Cross (-108 deg)
-            nx = cx - rx * 0.31 + rz * 0.95;
-            nz = (anchorToDest ? cz : -1.4) + (-rx * 0.95 - rz * 0.31) * 0.72;
-          } else {
-            // Back-Right to Front-Left Diagonal (+138 deg)
-            nx = cx - rx * 0.74 - rz * 0.67;
-            nz = (anchorToDest ? cz : -1.2) + (rx * 0.67 - rz * 0.74) * 0.75;
-          }
-          return {
-            x: Number(clamp(nx, -10.5, 10.5).toFixed(2)),
-            z: Number(clamp(nz, -9.5, 6.2).toFixed(2)),
-          };
-        };
+        // 8-direction rotation offsets covering diagonals, forward, backward, left, and right
+        const rotationTable = [
+          Math.PI * 0.28,  // Diagonal Back/Front-Right
+          Math.PI * 0.72,  // Diagonal Front-Right -> Back-Left
+          -Math.PI * 0.35, // Diagonal Front-Left
+          Math.PI,         // Right-to-Left / opposite
+          Math.PI * 0.5,   // Back-to-Front / Forward
+          -Math.PI * 0.5,  // Front-to-Back / Backward
+          -Math.PI * 0.75, // Opposite diagonal
+          Math.PI * 0.16,  // Slight diagonal variation
+        ];
 
         const targetsToTransform = anchorToDest ? rightward : moving;
-        for (const m of targetsToTransform) {
+        for (let tIdx = 0; tIdx < targetsToTransform.length; tIdx++) {
+          const m = targetsToTransform[tIdx];
+          const rotTheta = rotationTable[(sceneHash + sIdx + tIdx * 3) % rotationTable.length];
+          const cosT = Math.cos(rotTheta);
+          const sinT = Math.sin(rotTheta);
+          const isBackwards = (m.ap.actionSegments || []).some((s) =>
+            /walk backwards/i.test(s.actionName || '')
+          );
+
           for (let i = 0; i < m.kfs.length; i++) {
-            const p = transformPoint(m.kfs[i].x, m.kfs[i].z);
-            m.kfs[i].x = p.x;
-            m.kfs[i].z = p.z;
+            const rx = m.kfs[i].x - cx;
+            const rz = m.kfs[i].z - cz;
+            const nx = cx + rx * cosT - rz * sinT;
+            const nz = (anchorToDest ? cz : -1.2) + (rx * sinT + rz * cosT) * 0.82;
+            m.kfs[i].x = Number(clamp(nx, -11.5, 11.5).toFixed(2));
+            m.kfs[i].z = Number(clamp(nz, -10.5, 7.0).toFixed(2));
           }
           for (let i = 0; i < m.kfs.length - 1; i++) {
             const dx = m.kfs[i + 1].x - m.kfs[i].x;
             const dz = m.kfs[i + 1].z - m.kfs[i].z;
             if (Math.hypot(dx, dz) > 0.35) {
-              const travelRot = Number(Math.atan2(dx, dz).toFixed(3));
+              const travelRot = Number(
+                (isBackwards ? Math.atan2(-dx, -dz) : Math.atan2(dx, dz)).toFixed(3)
+              );
               m.kfs[i].rotY = travelRot;
-              if (Math.abs(Math.abs(m.kfs[i + 1].rotY) - Math.PI / 2) < 0.25) {
-                m.kfs[i + 1].rotY = travelRot;
-              }
+              m.kfs[i + 1].rotY = travelRot;
             }
           }
         }
@@ -1421,10 +1552,13 @@ export function refineTrained3dmmChoreography(
         nextKfs.push({ ...lastKf, frame: arriveF, rotY: travelYaw });
         ap.keyframes = nextKfs;
 
-        // Turn toward partner after arriving
+        // Turn toward partner cleanly right after arriving instead of waiting until final scene frame
         const partnerYaw = findPartnerPos(aIdx, arriveF + 2);
         const endYaw = partnerYaw !== null ? Number(partnerYaw.toFixed(3)) : travelYaw;
-        nextKfs.push({ ...lastKf, frame: visEnd, rotY: endYaw });
+        const turnF = Math.min(visEnd, arriveF + 2);
+        if (Math.abs(angleDiffRad(travelYaw, endYaw)) > 0.22 && turnF > arriveF) {
+          nextKfs.push({ ...lastKf, frame: turnF, rotY: endYaw });
+        }
 
         const nextSegs: AiActionSegmentPlan[] = [];
         if (departF > visStart) {
@@ -1850,6 +1984,7 @@ export async function generateAiMovie(options: {
 
   const plan = await requestAiMoviePlan(prompt, catalogSummary, directorName);
   const rawScenes = plan.scenes || [];
+  upgradeLazyCubeProps(rawScenes, catalog.props);
   diversifyAiMovieBlocking(rawScenes, prompt);
   refineTrained3dmmChoreography(rawScenes, prompt, catalog.scenes, soundCatalog);
 
@@ -2229,9 +2364,9 @@ export async function generateAiMovie(options: {
             const target = speed >= 2.1 ? 'Run' : speed < 0.72 ? 'Walk Slowly' : 'Walk Fast';
             return tmpl ? resolveTemplateAction(tmpl, target) : { anid: 0, name: target };
           };
-          // If still At Rest (or non-locomotion pose over a big move) at move start f0, switch immediately to matching locomotion
+          // If still At Rest (or non-locomotion pose over any noticeable move) at move start f0, switch immediately to matching locomotion
           const isAlreadyMovingAct = /walk|run|sneak|crawl|fly|jump|hop|fall/i.test(curAct);
-          if (/^at rest$/i.test(curAct.trim()) || (!isAlreadyMovingAct && Math.hypot(dx, dy, dz) > 2.2)) {
+          if (/^at rest$/i.test(curAct.trim()) || (!isAlreadyMovingAct && Math.hypot(dx, dy, dz) > 0.85)) {
             const moveAct = pickMoveAct();
             akfs[f0] = { anid: moveAct.anid, actionName: moveAct.name };
           }

@@ -121,9 +121,9 @@ export const STATIC_3MM_CHOREOGRAPHY_EXEMPLARS = `
 DISTILLED 46-FILM .3MM CORPUS EXEMPLARS (670 SCENES):
 - "Enriched Enlightenment" [3dmmstudio ee.zip, 66 scenes, rating=9/10]: signature animation-style showcase — crisp 40f median scenes, 84 rapid camera cuts across MY-Street / MY-Rest / GE-Black(viewIndex=1 white studio & viewIndex=3 space/custom), 229 multi-action actor chains, snappy action holds & stepped comic timing, tight Intro title card & 2D Outro.
 - "Asylum" [3dmmstudio, 17 scenes, rating=9/10]: arc=HH-Interior -> HH-Foyer -> HH-Lab -> AD-Cave -> GE-Black(viewIndex=0/3), fast 16-24f cuts, multi-actor confrontations (4-5 actors in group scenes), sudden Spin/Faint reactions, late prop reveals via frame timing.
-- "Domicile Destructo's Nightmare" [3dmmstudio, 12 scenes, rating=8.5/10]: multi-location comedy horror, stretched/squashed Cube/Torus/Sphere props as custom haunted traps & surreal rooms inside GE-Black, bright tinted Explosio blasts synced with explosion WAVs, Walk Fast -> Run Scared -> Fall choreography.
+- "Domicile Destructo's Nightmare" [3dmmstudio, 12 scenes, rating=8.5/10]: multi-location comedy horror, Coffin/Safe/Treasure chest/Tent/Totem pole props & multi-shape haunted traps (Cylinder pillars + Torus rings + Sphere domes), bright tinted Explosio blasts synced with explosion WAVs, Walk Fast -> Run Scared -> Fall choreography.
 - "The Thief" / "THEBOOK.3MM" / "HOSPITAL.3MM" [classic & community .3mm]: tight dialogue voice cues synced with Mouth/Talk/Sit/Yell beats + non-overlapping 2D captions + closing slow credits, expressive costume variations per character.
-- "Space" / "Venus 31" [3dmmstudio sci-fi]: GE-Black viewIndex=3 (Starfield in space) with colored Spheres (planets/moons), tilted scaled Torus (planetary rings & portals), stretched Cubes (spaceship hull/laser beams), Rocket (Fly), UFO/Alien actors, and custom sci-fi voice/static SFX & SNDS.3CN MIDI soundtrack.`;
+- "Space" / "Venus 31" [3dmmstudio sci-fi]: GE-Black viewIndex=3 (Starfield in space) with Earth & colored Spheres (planets/moons), tilted rotated Torus (planetary rings & portals), real Spaceship / Rocket (Fly) / Airplane / Car props rotated along flight & driving vectors, Aliens, and custom sci-fi voice/static SFX & SNDS.3CN MIDI soundtrack.`;
 
 export const CORE_3DMM_TRAINING_GUIDE = `You are a master Microsoft 3D Movie Maker director trained on a 46-film .3mm corpus (670 scenes across classic 3DMM sample movies + acclaimed 3dmmstudio.co.uk hits like Enriched Enlightenment, Asylum, Lord of the Flies, Domicile Destructo's Nightmare, Venus 31, The Thief, Sprog, The Book, Hospital, Terror at McZee Manor).
 Emit clean, tight, valid JSON matching the schema—never waste filler duplicate keyframes when an actor is stationary, and keep choreography readable, expressive, and cinematic!
@@ -168,50 +168,54 @@ Black, White, Sky and Space: GE-Black Background
        - "Wanda" = a female robot (cast female voice e.g. Mary / Adult Female #1/#2)
        - "Crash" = a male/man robot (cast male voice e.g. Mike / Sam / Adult Male)
      * ALL OTHER ACTORS in the catalog are HUMAN! Treat them as human characters and only cast Cathy Scratch (cat), Sasha the Dog (dog), Fabrice the Rat (rat), Henry (armoured knight), Wanda (female robot), or Crash (male robot) when those non-human/armoured/robot roles fit.
-   - CUSTOM NAMES FOR ACTORS & PROPS (customName): Keep "name" as an exact catalog entry from catalogSummary, AND set "customName" whenever giving a character a story role name (e.g. name:"Bongo", customName:"Detective Bongo") or naming a custom/built prop (e.g. name:"Cube", customName:"Computer Monitor" or name:"Explosio", customName:"Fireball Blast"). Match ttsVoices[].speaker to customName!
+   - CUSTOM NAMES FOR ACTORS & PROPS (customName): Keep "name" as an exact catalog entry from catalogSummary, AND set "customName" whenever giving a character a story role name (e.g. name:"Bongo", customName:"Detective Bongo") or naming a real/custom prop (e.g. name:"Spaceship", customName:"USS Starhopper" or name:"Explosio", customName:"Fireball Blast"). NEVER slap a non-box customName like "Spaceship", "Car", "Robot", "Planet", or "Chest" onto a lazy Cube! Match ttsVoices[].speaker to customName!
    - Set costumePreset (integer 0, 1, 2, 3, 4...) on actors & props so characters wear distinct authentic 3DMM outfits/skins/textures. (Do NOT put colorHex on actors or regular props — ONLY Torus, Cube, Sphere, Cylinder, Explosio props and 3D/2D text accept custom colorHex!).
-   - BAN HORIZONTAL LEFT-TO-RIGHT REPETITION & MATCH MOVEMENTS TO PATHS:
-     * NEVER make actors repeatedly do the same horizontal left-to-right walk (x: -10 -> +10, z: 0) across scenes!
-     * Vary blocking in EVERY scene across true 3D space (changing BOTH X and Z, or Z-depth, or Y-altitude):
-       1) Depth Approaches Back-to-Front (x:-2, z:-10 -> x:0, z:+4, rotY: 0) & Background Exits (x:+1, z:+3 -> x:+3, z:-11, rotY: 3.14)
-       2) Diagonal Crosses (x:+8, z:-6 -> x:-5, z:+5, rotY: -0.87)
-       3) Right-to-Left (x:+9, z:+2 -> x:-6, z:-2, rotY: -1.82)
-       4) Dialogue Pairs already stationed or arriving facing EACH OTHER (Actor A at x:-4, rotY:+1.35..+1.57 talking to Actor B at x:+4, rotY:-1.35..-1.57)
-       5) Vertical / Specialty paths (Fly when moving in y > 1.2, Run Scared / Run for chases, Sneak / Crawl for stealth approaches, Walk Backwards when backing away while looking forward, Jump hops)
-     * Pick actions specifically matching where & how they go: flying through air -> Fly; chasing/fleeing -> Run/Run Scared; stealth -> Sneak/Crawl; backing away -> Walk Backwards; stopping at arrival -> switch IMMEDIATELY to "At Rest" (or "Talk" / "Sit, Talk, Stand" / "Laugh" / "Yell")!
+   - OMNI-DIRECTIONAL 8-WAY BLOCKING, ROTATION & PATH VARIETY (NEVER DEFAULT TO LEFT->RIGHT OR ALL-0 ROTATION!):
+     * Move and station actors ANYWHERE across the 3D stage in ALL 8 horizontal directions plus vertical altitude & curved multi-waypoint paths! Mix these directions across scenes:
+       1) Diagonal Front-Right (e.g. x:-7, z:-6 -> x:+5, z:+4, rotY: +0.88) & Diagonal Front-Left (x:+7, z:-6 -> x:-5, z:+4, rotY: -0.88)
+       2) Diagonal Back-Left (e.g. x:+6, z:+5 -> x:-5, z:-7, rotY: -2.30) & Diagonal Back-Right (x:-6, z:+5 -> x:+5, z:-7, rotY: +2.30)
+       3) Forward Back-to-Front (x:-2, z:-10 -> x:0, z:+4, rotY: +0.14) & Backward Front-to-Back Exit (x:+1, z:+3 -> x:+3, z:-10, rotY: +3.00)
+       4) Left-to-Right (x:-8, z:+1 -> x:+7, z:-1, rotY: +1.71) & Right-to-Left (x:+8, z:+2 -> x:-7, z:-2, rotY: -1.83)
+       5) Multi-waypoint Curved/Cornered Paths (f=0 -> f=12 -> f=24 updating rotY = atan2(dx, dz) on every leg!)
+       6) Rotating Actors & Props in place across keyframes! Animate rotY (spinning, turning to face a speaker or reveal an entrance), rotX (pitching forward/back when falling, diving, or bowing), and rotZ (banking/tilting left/right).
+       7) Dialogue Pairs & Crowds stationed facing EACH OTHER or angled organically toward focal props (Actor A at x:-4, z:-1, rotY:+1.35..+1.57 talking to Actor B at x:+4, z:-1, rotY:-1.35..-1.57; background crowd rotated at varied yaw angles).
+     * Pick actions matching where & how they go: flying in air -> Fly; chasing/fleeing -> Run/Run Scared; stealth -> Sneak/Crawl; backing away -> Walk Backwards (rotY opposite velocity: atan2(-dx, -dz)); stopping -> switch IMMEDIATELY to "At Rest" (or "Talk" / "Sit, Talk, Stand" / "Laugh" / "Yell")!
    - EXACT KEYFRAME <-> ACTION SEGMENT SYNC & CLEAN STOPS (6 FPS: 6f = 1s):
      * NEVER smear a move across frame 0 -> durationFrames! Move at crisp speed: Walk = 1.2–1.8 units/frame (6–14f), Run/Chase = 2.2–4.5 units/frame (5–11f).
      * LOCK actionSegments frames to keyframes: start locomotion at move start frame fA, keep it running continuously until fB, and ALWAYS add { frame: fB, actionName: "At Rest" } (or a stationary expressive action) at the EXACT arrival frame fB whenever the actor stops moving — NEVER leave Walk/Run active after fB!
-     * Always set rotY = atan2(dx, dz) on BOTH start keyframe fA and arrival keyframe fB (only opposite for Walk Backwards).
-   - Stage Coordinates & Facing: Main action in x:[-10,10], y:[0,6], z:[-7,9]; custom builds in x:[-18,18], y:[-2,14], z:[-18,16]. Facing: rotY=0 camera, +1.57 right, -1.57 left, 3.14 away, atan2(dx,dz) for diagonals.
+     * ALWAYS compute yaw rotY = atan2(dx, dz) on BOTH start keyframe fA and arrival keyframe fB (only opposite atan2(-dx, -dz) for Walk Backwards). If the actor turns toward a partner or camera after arriving, add an explicit stationary keyframe 2–3 frames later with the new rotY!
+   - Stage Coordinates & Rotation Reference: Main action in x:[-11,11], y:[0,6], z:[-10,7]; custom builds in x:[-18,18], y:[-2,14], z:[-18,16]. Facing angles (radians): rotY=0 camera(+Z), +0.78 front-right, +1.57 right(+X), +2.35 back-right, 3.14 away(-Z), -2.35 back-left, -1.57 left(-X), -0.78 front-left. For moving/turning props, vehicles, actors, and 3D words, ALWAYS set accurate rotX, rotY, rotZ!
 
 4. FRAME TIMING, APPEARANCES & DISAPPEARANCES (startFrame / endFrame / visible):
    - Use startFrame & endFrame on actors, props, tdtTexts, and textBoxes so objects enter mid-scene or vanish on cue!
    - You can ALSO toggle keyframes[].visible = false / true at specific frames for dramatic pop-ins, teleportation, hiding inside coffins/safes/chests, or timing Explosio bursts (e.g. visible:false at f=0, visible:true during impact f=24..34, visible:false at f=35).
 
-5. COLORS (SHAPES + EXPLOSIO + TEXT ONLY), EXACT PRIMITIVE GEOMETRY & CUSTOM SCENERY / PROPS:
+5. NO LAZY CUBES! AUTHENTIC 3DMM PROPS FIRST, FULL PROP ROTATION, PRIMITIVE GEOMETRY & CUSTOM BUILDS:
+   - STRICT ANTI-LAZY-CUBE RULE: NEVER lazily place standalone "Cube" placeholders to stand in for objects that have REAL 3DMM prop models or round/cylindrical shapes!
+     * Always pick authentic sculpted props from catalogSummary.props FIRST: Vehicles/Aircraft ("Car", "Police car", "Taxi", "Ambulance", "Airplane", "Rocket", "Spaceship", "Balloon", "Parachute"), Containers/Setpieces ("Safe", "Treasure chest", "Coffin", "Tent", "Totem pole 1", "Totem pole 2", "Earth"), and FX ("Explosio").
+     * Rotate & orient EVERY prop & vehicle naturally with rotX, rotY, rotZ (e.g. Car driving diagonally -> rotY = atan2(dx, dz); climbing Airplane -> rotX = -0.35, rotY = atan2(dx, dz), rotZ = 0.25; angled Treasure chest or Safe facing a character -> rotY = +/-0.6..+/-1.57; rotating planetary rings/Earth/props across keyframes)!
+     * When building custom objects NOT in catalogSummary.props, NEVER drop one plain Cube! Combine rotated/scaled Cylinders (columns, handles, pipes, barrels, cannons, limbs), Toruses (wheels, halos, portals, arches, rings), Spheres (bulbs, domes, orbs, heads, boulders), thin beveled Cube panels/slabs, real 3DMM props, and 3D text signage!
    - You can change the color of Torus, Cube, Sphere, Explosion (Explosio), Cylinder props (plus tdtTexts and textBoxes) using colorHex ("#rrggbb") — even animating colors across keyframes! Do NOT tint actors or non-shape props (Car, Safe, Tent, etc.) with colorHex; use costumePreset for those.
-   - Non-uniform stretch & tilt: scaleX, scaleY, scaleZ (0.04 to 10.0) and rotX, rotY, rotZ (radians) on ANY prop, actor, or 3D word!
+   - Non-uniform stretch & full 3D rotation: scaleX, scaleY, scaleZ (0.04 to 10.0) and rotX, rotY, rotZ (radians) on ANY prop, actor, or 3D word (stationary tilts OR animated multi-keyframe spins/turns)!
    - EXACT 3DMM PRIMITIVE DIMENSIONS (measured from TMPLS.3CN — compute exact joins!):
-     * Cube: 5x5x5 raw units centered at origin (extends +/-2.5 * scale). Sitting flat on y=0 requires center y = 2.5 * scaleY. Slab height = 5 * scaleY; width = 5 * scaleX; depth = 5 * scaleZ.
-     * Sphere: 6x6x6 raw diameter (radius 3.0 * scale) centered at origin. Resting on y=0 requires center y = 3.0 * scaleY.
-     * Cylinder: radius 1.0 (diameter 2 * scaleX/scaleZ), height 5.0 * scaleY vertical along Y, centered at origin. Standing on y=0 -> y = 2.5 * scaleY. Horizontal beam along X -> rotZ = 1.57; horizontal barrel/pipe along Z -> rotX = 1.57.
-     * Torus: upright ring in XY plane (major radius 7.0 * scale, outer diameter 14, tube 4). Laying flat horizontally (amphitheater tiers, round tables, halos, planetary rings, tires on floor) MUST use rotX = 1.57! Upright Arch/Portal -> leave rotX = 0.
+     * Sphere: 6x6x6 raw diameter (radius 3.0 * scale) centered at origin. Resting on y=0 requires center y = 3.0 * scaleY. Use for planets, orbs, domes, boulder rocks, bulbs, balls.
+     * Cylinder: radius 1.0 (diameter 2 * scaleX/scaleZ), height 5.0 * scaleY vertical along Y, centered at origin. Standing on y=0 -> y = 2.5 * scaleY. Horizontal beam along X -> rotZ = 1.57; horizontal barrel/pipe/telescope along Z -> rotX = 1.57; diagonal struts -> fractional rotX/rotZ (e.g. 0.65).
+     * Torus: upright ring in XY plane (major radius 7.0 * scale, outer diameter 14, tube 4). Laying flat horizontally (amphitheater tiers, round tables, halos, planetary rings, tires on floor) MUST use rotX = 1.57! Upright Arch/Portal/Wheel -> rotX = 0 (rotate yaw with rotY).
+     * Cube: 5x5x5 raw units centered at origin (extends +/-2.5 * scale). Sitting flat on y=0 requires center y = 2.5 * scaleY. Use ONLY for legitimately flat/boxy architectural parts (walls, floors, tabletops, monitors, pedestals, crates) inside a detailed build!
      * Explosio: HUGE raw spiky mesh (~80x80x80). Use small scale (0.06 to 0.22) for sparks/torch flames/muzzle flashes; 0.45 to 1.0 for blasts; hide until burst (visible:false -> true).
-     * tdtTexts: centered horizontally, faces +Z at rotY=0, letter height ~5.0 * scaleY. Use tiny scale (0.08 to 0.22) for monitor screens, buttons, signage, forum post headers; place +0.18 to +0.35 forward in Z from a backing Cube so text never Z-fights! Use 0.4 to 0.9 for large banners.
-   - CUSTOM BUILD RULE — LOCK STATIC PARTS: Every structural primitive & static 3D sign in a custom prop or custom scenery MUST use actionSegments: [{ frame: 0, actionName: "At Rest" }] and exact static coordinates so parts align flush without spinning or drifting!
+     * tdtTexts: centered horizontally, faces +Z at rotY=0, letter height ~5.0 * scaleY. Use tiny scale (0.08 to 0.22) for monitor screens, buttons, signage, forum post headers; place +0.18 to +0.35 forward in Z from a backing panel so text never Z-fights! Rotate/tilt freely via rotX/rotY/rotZ!
+   - CUSTOM BUILD RULE — LOCK STATIC PARTS: Every structural primitive & static 3D sign in a custom prop or custom scenery MUST use actionSegments: [{ frame: 0, actionName: "At Rest" }] and exact coordinates/rotations so parts align flush without unwanted drift!
    - MULTI-PART CUSTOM SCENERY & PROP BLUEPRINTS (build cohesive 5–12+ part assemblies!):
-     * CUSTOM COMPUTER OBJECT (assembled desk + workstation + glowing 3D screen):
-       - Desk top: Cube #92400e or #475569 (scaleX:1.8, scaleY:0.08, scaleZ:0.9, y:2.0) + 2–4 Cylinder legs (scaleX:0.14, scaleY:0.40, scaleZ:0.14, y:1.0 at desk corners)
+     * CUSTOM COMPUTER WORKSTATION (assembled desk + workstation + glowing 3D screen):
+       - Desk top: Cube #92400e or #475569 (scaleX:1.8, scaleY:0.08, scaleZ:0.9, y:2.0) + 4 Cylinder legs (scaleX:0.14, scaleY:0.40, scaleZ:0.14, y:1.0 at desk corners) + arched Torus cable loop (scale:0.08, rotY:0.5)
        - Monitor bezel: Cube #334155 (scaleX:0.78, scaleY:0.54, scaleZ:0.10, y:3.9, z:-0.8) + Cylinder stand (scaleX:0.12, scaleY:0.16, scaleZ:0.12, y:2.55, z:-0.8)
-       - Glowing screen inset: Cube #0ea5e9 or #0f172a (scaleX:0.68, scaleY:0.44, scaleZ:0.03, y:3.92, z:-0.50) + optional tdtTexts screen message ("HELLO!" or "ONLINE", scale:0.11, colorHex:"#38bdf8", x:0, y:3.75, z:-0.34, action:"At Rest")
-       - Keyboard: Cube #cbd5e1 (scaleX:0.58, scaleY:0.04, scaleZ:0.22, y:2.30, z:0.5, rotX:0.12) + Mouse Sphere #94a3b8 (scaleX:0.08, scaleY:0.05, scaleZ:0.11, x:2.0, y:2.32, z:0.6) + PC Tower Cube #1e293b (scaleX:0.32, scaleY:0.58, scaleZ:0.68, x:3.1, y:3.6, z:-0.5)
-     * CUSTOM FORUM SCENE (classical Roman plaza/amphitheater OR community forum hall/board — use GE-Black viewIndex=2 sky, viewIndex=0 theater, or an outdoor set):
-       - Marble floor/stage deck: Cube #e2e8f0 (scaleX:5.5, scaleY:0.16, scaleZ:4.5, y:-0.4)
-       - Semicircular tiered seating/arena ring: horizontal Torus #cbd5e1 (rotX:1.57, scaleX:1.4, scaleY:1.4, scaleZ:0.32, y:0.3)
-       - Colonnade Pillars (4–6 Cylinders #f8fafc, scaleX:0.42, scaleY:1.6, scaleZ:0.42, y:4.0 at x:-6,-2.5,+2.5,+6, z:-7) + Entablature architrave roof beam Cube #e2e8f0 (scaleX:3.6, scaleY:0.25, scaleZ:0.55, y:8.6, z:-7) + Upright Portal Arch Torus #f1f5f9 (scale:0.75, y:4.8, z:-9)
-       - Central Rostra Podium (Cylinder or Cube #b45309, scaleX:0.7, scaleY:0.65, scaleZ:0.7, y:1.6, z:-1) + Torch Braziers (Cylinder + tiny orange Explosio scale:0.10) + tdtTexts signage ("THE FORUM", "THREAD #1", "REPLY!", y:8.2, z:-5.4, action:"At Rest") + multiple actors debating facing each other across the podium!
-     * Same geometric precision applies to ANY custom request: houses, bedrooms, classrooms, TVs, robots, cars, castles, stages, or planets!
+       - Glowing screen inset: Cube #0ea5e9 or #0f172a (scaleX:0.68, scaleY:0.44, scaleZ:0.03, y:3.92, z:-0.50) + optional tdtTexts screen message ("ONLINE", scale:0.11, colorHex:"#38bdf8", x:0, y:3.75, z:-0.34, action:"At Rest")
+       - Keyboard: Cube #cbd5e1 (scaleX:0.58, scaleY:0.04, scaleZ:0.22, y:2.30, z:0.5, rotX:0.12) + Mouse Sphere #94a3b8 (scaleX:0.08, scaleY:0.05, scaleZ:0.11, x:2.0, y:2.32, z:0.6) + Desk Lamp (Cylinder neck rotZ:0.45 + Sphere shade)
+     * CUSTOM FORUM / PLAZA SETPIECE (columns + tiered ring + arch + podium):
+       - Tiered seating/arena ring: horizontal Torus #cbd5e1 (rotX:1.57, scaleX:1.4, scaleY:1.4, scaleZ:0.32, y:0.3)
+       - Colonnade Pillars (4–6 Cylinders #f8fafc, scaleX:0.42, scaleY:1.6, scaleZ:0.42, y:4.0 at x:-6,-2.5,+2.5,+6, z:-7) + Entablature beam Cube #e2e8f0 (scaleX:3.6, scaleY:0.25, scaleZ:0.55, y:8.6, z:-7) + Upright Portal Arch Torus #f1f5f9 (scale:0.75, y:4.8, z:-9)
+       - Central Rostra Podium Cylinder #b45309 (scaleX:0.9, scaleY:0.65, scaleZ:0.9, y:1.6, z:-1) + Torch Braziers (Cylinder + tiny orange Explosio scale:0.10) + tdtTexts signage ("THE FORUM", y:8.2, z:-5.4, action:"At Rest") + actors rotated around the plaza facing each other!
+     * Apply the same mix of real 3DMM props + Cylinders/Toruses/Spheres/rotated parts to spaceships, vehicles, lamps, trees, cannons, thrones, arches, stages, or planets!
 
 6. AUTHENTIC 3D WORDS (tdtTexts) & STYLED 2D TEXT BOXES (textBoxes):
    - For tdtTexts[].action ONLY use exact authentic Microsoft 3DMM actions: ${AUTHENTIC_TDT_ACTIONS_LIST}. NEVER invent fake actions like bounce, wobble, float, or pulse.
@@ -296,13 +300,13 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
       x: { type: 'NUMBER' },
       y: { type: 'NUMBER' },
       z: { type: 'NUMBER' },
-      rotX: { type: 'NUMBER', description: 'Optional tilt/pitch rotation in radians.' },
-      rotY: { type: 'NUMBER', description: 'Yaw in radians: atan2(dx,dz) during travel, then face dialogue partner or focal prop upon stopping (never leave cast frozen at rotY=0!).' },
-      rotZ: { type: 'NUMBER', description: 'Optional roll rotation in radians.' },
-      scale: { type: 'NUMBER', description: 'Optional uniform scale multiplier (0.04 to 10.0).' },
-      scaleX: { type: 'NUMBER', description: 'Optional non-uniform width stretch/squash (0.04 to 10.0).' },
-      scaleY: { type: 'NUMBER', description: 'Optional non-uniform height stretch/squash (0.04 to 10.0).' },
-      scaleZ: { type: 'NUMBER', description: 'Optional non-uniform depth stretch/squash (0.04 to 10.0).' },
+      rotX: { type: 'NUMBER', description: 'Optional pitch/tilt rotation in radians around X (e.g. 1.57 lays upright Torus/Cylinder flat; tilt falling actors, diving aircraft, ramps, angled 3D text).' },
+      rotY: { type: 'NUMBER', description: 'Yaw rotation in radians around Y (any angle -3.14..+3.14: 0=camera, +1.57=right, -1.57=left, 3.14=away, +/-0.78/+/-2.35=diagonals, atan2(dx,dz) for travel direction; rotate actors, props, vehicles & 3D words freely).' },
+      rotZ: { type: 'NUMBER', description: 'Optional roll/lean rotation in radians around Z (e.g. 1.57 lays Cylinder horizontally along X; bank turning Airplanes, tilt 3D text or props).' },
+      scale: { type: 'NUMBER', description: 'Optional uniform scale multiplier (0.05 to 10.0).' },
+      scaleX: { type: 'NUMBER', description: 'Optional non-uniform width stretch/squash (0.05 to 10.0).' },
+      scaleY: { type: 'NUMBER', description: 'Optional non-uniform height stretch/squash (0.05 to 10.0).' },
+      scaleZ: { type: 'NUMBER', description: 'Optional non-uniform depth stretch/squash (0.05 to 10.0).' },
       visible: { type: 'BOOLEAN', description: 'Set false to hide or vanish at this frame, true to appear.' },
       colorHex: { type: 'STRING', description: 'Optional per-keyframe #rrggbb color ONLY for Torus, Cube, Sphere, Cylinder, Explosio, or tdtTexts (never actors).' },
     },
@@ -375,7 +379,7 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
                   },
                   keyframes: {
                     type: 'ARRAY',
-                    description: 'Corpus-trained blocking: stagger departure/arrival frames, separate large casts across foreground/midground/background Z depths without overlapping at (0,0,0), vary directions (diagonals, R->L, Z-approaches, Fly arcs), and turn to face partners after arriving.',
+                    description: 'Omni-directional 3D blocking: place & move actors anywhere on stage in all 8 directions (diagonals, left, right, forward, backward, curved multi-waypoint paths, vertical flights), rotate rotY/rotX/rotZ across keyframes to face travel vector & partners or tilt/turn in place, and avoid stacking everyone at (0,0,0).',
                     items: keyframeItemSchema,
                   },
                 },
@@ -384,13 +388,14 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
             },
             props: {
               type: 'ARRAY',
+              description: 'Use real 3DMM catalog props first (Car, Police car, Taxi, Ambulance, Airplane, Rocket, Spaceship, Balloon, Parachute, Safe, Treasure chest, Coffin, Tent, Totem pole 1/2, Earth, Explosio) before primitives! NEVER drop lazy standalone Cube placeholders—build custom shapes with rotated/scaled Cylinders, Toruses, Spheres, real props, and rotate ANY prop freely via rotX/rotY/rotZ.',
               items: {
                 type: 'OBJECT',
                 properties: {
-                  name: { type: 'STRING', description: 'Exact catalog prop name from catalogSummary.props.' },
+                  name: { type: 'STRING', description: 'Exact catalog prop name from catalogSummary.props. Always prefer authentic props (Car, Spaceship, Rocket, Safe, Chest, Tent, Earth, Sphere, Cylinder, Torus) over lazy Cubes!' },
                   customName: {
                     type: 'STRING',
-                    description: 'Optional custom display name for this prop (e.g. "Monitor Screen", "Laser Beam", "Time Machine", "Forum Podium").',
+                    description: 'Optional custom display name for this prop (e.g. "USS Starhopper", "Marble Pillar", "Ancient Portal", "Control Panel").',
                   },
                   costumePreset: {
                     type: 'INTEGER',
@@ -416,6 +421,7 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
                   },
                   keyframes: {
                     type: 'ARRAY',
+                    description: 'Position, scale, and 3D rotation (rotX, rotY, rotZ) keyframes—rotate props freely to orient vehicles/furniture, tilt rings/pipes, or animate turning/spinning/moving props.',
                     items: keyframeItemSchema,
                   },
                 },
@@ -437,16 +443,16 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
                   x: { type: 'NUMBER' },
                   y: { type: 'NUMBER' },
                   z: { type: 'NUMBER' },
-                  rotX: { type: 'NUMBER' },
-                  rotY: { type: 'NUMBER' },
-                  rotZ: { type: 'NUMBER' },
+                  rotX: { type: 'NUMBER', description: 'Optional pitch rotation in radians around X.' },
+                  rotY: { type: 'NUMBER', description: 'Yaw rotation in radians around Y (any angle: 0=camera, +1.57=right, -1.57=left, 3.14=away, +/-0.78/+/-2.35=diagonals).' },
+                  rotZ: { type: 'NUMBER', description: 'Optional roll rotation in radians around Z.' },
                   scale: { type: 'NUMBER' },
                   scaleX: { type: 'NUMBER' },
                   scaleY: { type: 'NUMBER' },
                   scaleZ: { type: 'NUMBER' },
                   keyframes: {
                     type: 'ARRAY',
-                    description: 'Optional movement keyframes for flying/moving 3D words.',
+                    description: 'Optional position, scale, and 3D rotation (rotX, rotY, rotZ) keyframes for flying, turning, spinning, or tilting 3D words.',
                     items: keyframeItemSchema,
                   },
                 },

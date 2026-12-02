@@ -542,8 +542,8 @@ function evalMonotoneHermiteSegment(
 }
 
 function lerpShortestAngle(a: number, b: number, t: number): number {
-  let diff = ((b - a + Math.PI) % (2 * Math.PI)) - Math.PI;
-  if (diff < -Math.PI) diff += 2 * Math.PI;
+  const TAU = Math.PI * 2;
+  const diff = ((((b - a + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
   return a + diff * t;
 }
 
