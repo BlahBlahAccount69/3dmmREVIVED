@@ -450,7 +450,10 @@ export async function loadOfficial3mmMovie(
               });
               cursor = nextCp;
             }
-            while (idx < glmpEvents.length && glmpEvents[idx].cp <= nextCp) {
+            while (
+              idx < glmpEvents.length &&
+              Math.min(rawCombined.length, glmpEvents[idx].cp) <= nextCp
+            ) {
               applyGlmpEv(glmpEvents[idx]);
               idx++;
             }

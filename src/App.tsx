@@ -243,16 +243,11 @@ export default function App() {
               const nextSceneIdx = tr.targetSceneIndex;
               sound3DMM.stopLoopingSfx();
               const nextSceneObj = scenes[nextSceneIdx];
-              const holdOnZero = Boolean(
-                nextSceneObj?.textBoxes?.some(
-                  (tb) => tb.isScrolling && 0 >= tb.startFrame && 0 <= tb.endFrame
-                )
-              );
               playheadRef.current = {
                 sceneIndex: nextSceneIdx,
                 frame: 0,
                 renderFrame: 0,
-                scrollHoldActive: holdOnZero,
+                scrollHoldActive: false,
                 scrollElapsedSec: 0,
                 completedScrollIds: {},
               };
@@ -264,7 +259,7 @@ export default function App() {
               setStatusMessage(
                 `Playing Scene ${nextSceneIdx + 1}/${scenes.length}: ${nextSceneObj.sceneName}`
               );
-              triggerAudiosForFrame(nextSceneObj, 0);
+              saveWatchedMovieToStorage(movieRef.current);
               tr.phase = 'in';
               tr.elapsed = 0;
               tr.duration = 0.72;
@@ -275,9 +270,29 @@ export default function App() {
           } else {
             const p = Math.min(1, tr.elapsed / Math.max(0.05, tr.duration));
             if (p >= 0.996) {
+              const resumedSceneIdx = tr.targetSceneIndex;
+              const resumedSceneObj = scenes[resumedSceneIdx];
+              const holdOnZero = Boolean(
+                resumedSceneObj?.textBoxes?.some(
+                  (tb) => tb.isScrolling && 0 >= tb.startFrame && 0 <= tb.endFrame
+                )
+              );
               activeTransitionRef.current = null;
               setTransitionOverlay(null);
+              playheadRef.current = {
+                sceneIndex: resumedSceneIdx,
+                frame: 0,
+                renderFrame: 0,
+                scrollHoldActive: holdOnZero,
+                scrollElapsedSec: 0,
+                completedScrollIds: {},
+              };
+              setCurrentFrame(0);
+              setRenderFrame(0);
+              triggerAudiosForFrame(resumedSceneObj, 0);
             } else {
+              playheadRef.current.frame = 0;
+              playheadRef.current.renderFrame = 0;
               setTransitionOverlay({
                 mode: tr.kind,
                 phase: 'in',
@@ -285,6 +300,8 @@ export default function App() {
                 snapshotImageData: tr.snapshotImageData,
               });
             }
+            rafId = window.requestAnimationFrame(step);
+            return;
           }
         }
 
@@ -375,6 +392,25 @@ export default function App() {
 
             if (transKind === 'dissolve') {
               const snap = stageCaptureRef.current?.() || null;
+              const nextSceneObj = scenes[candidateNext];
+              sound3DMM.stopLoopingSfx();
+              playheadRef.current = {
+                sceneIndex: candidateNext,
+                frame: 0,
+                renderFrame: 0,
+                scrollHoldActive: false,
+                scrollElapsedSec: 0,
+                completedScrollIds: {},
+              };
+              setCurrentSceneIndex(candidateNext);
+              setSelectedEntityId(null);
+              setSelectedEntityType(null);
+              setCurrentFrame(0);
+              setRenderFrame(0);
+              setStatusMessage(
+                `Playing Scene ${candidateNext + 1}/${scenes.length}: ${nextSceneObj.sceneName}`
+              );
+              saveWatchedMovieToStorage(movieRef.current);
               activeTransitionRef.current = {
                 kind: 'dissolve',
                 phase: 'in',
@@ -389,6 +425,8 @@ export default function App() {
                 progress: 0,
                 snapshotImageData: snap,
               });
+              rafId = window.requestAnimationFrame(step);
+              return;
             }
 
             nextSceneIndex = candidateNext;
