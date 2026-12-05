@@ -858,6 +858,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const lastPointerClientRef = useRef({ x: 0, y: 0 });
   const dragStartWorldPosRef = useRef({ x: 0, y: 0, z: 0, rotX: 0, rotY: 0, rotZ: 0 });
   const dragLiveWorldPosRef = useRef({ x: 0, y: 0, z: 0, rotX: 0, rotY: 0, rotZ: 0 });
+  const pointerTargetWorldRef = useRef({ x: 0, y: 0, z: 0, rotX: 0, rotY: 0, rotZ: 0 });
   const prevStoragePosRef = useRef({ x: 0, y: 0, z: 0 });
   const lastHeadingPosRef = useRef({ x: 0, z: 0 });
   const recordingFrameRef = useRef(0);
@@ -2098,6 +2099,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     dragStartWorldPosRef.current = { ...worldStart };
     dragLiveWorldPosRef.current = { ...worldStart };
+    pointerTargetWorldRef.current = { ...worldStart };
     prevStoragePosRef.current = { x: startStorage.x, y: startStorage.y, z: startStorage.z };
     lastHeadingPosRef.current = { x: worldStart.x, z: worldStart.z };
     recordingFrameRef.current = currentFrameRef.current;
@@ -2122,7 +2124,178 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
   };
 
-  // Pointer Move: Ground XZ drag OR Up & Down XY drag OR 3D Rotate (X/Y/Z) + 6 FPS recording
+  /**
+   * Computes authentic 3DMM per-frame travel speed (`cel.dwr * entityScale`) from
+   * `microsoft/Microsoft-3D-Movie-Maker` ACTOR.CPP `_FGetDwrRecord` (which uses `cel.dwr * rScaleStep`
+   * directly for all actions, even `grfactn & factnStatic`) and TDT.CPP (`kdwrStepWalk = 1.0`, `kdwrStep = 5.0`).
+   */
+  const resolveActionSpeedForEntity = (
+    entityId: string,
+    type: StageEntityType,
+    evalFrame: number
+  ): number => {
+    const curScene = sceneDataRef.current;
+    if (type === 'actor') {
+      const actor = curScene.actors.find((a) => a.id === entityId);
+      if (!actor) return 0;
+      const kf = resolveInterpolatedKeyframe(actor.keyframes, evalFrame, undefined, false);
+      const uniformScale = Math.max(
+        0.1,
+        ((kf.scaleX ?? 1) + (kf.scaleY ?? 1) + (kf.scaleZ ?? 1)) / 3
+      );
+      const resolvedAct = resolveActorActionAtFrame(actor, evalFrame);
+      const rig = actorRigsRef.current.get(actor.id);
+      const parsedAction =
+        activeActionsRef.current.get(`${actor.id}:${resolvedAct.anid}`) ||
+        rig?.template.actionCache.get(resolvedAct.anid) ||
+        rig?.template.actionCache.get(0);
+      if (!parsedAction || parsedAction.cels.length === 0) {
+        return 2.5 * uniformScale;
+      }
+      const localCelFrame = resolvedAct.freeze
+        ? resolvedAct.celOffset
+        : resolvedAct.celOffset + Math.max(0, evalFrame - resolvedAct.startFrame);
+      const count = parsedAction.cels.length;
+      const icel = ((Math.floor(localCelFrame) % count) + count) % count;
+      const celDwr = parsedAction.cels[icel]?.dwr ?? 2.5;
+      return Math.max(0, celDwr) * uniformScale;
+    }
+
+    if (type === 'prop') {
+      const prop = curScene.props.find((p) => p.id === entityId);
+      if (!prop) return 0;
+      const kf = resolveInterpolatedKeyframe(prop.keyframes, evalFrame, undefined, false);
+      const uniformScale = Math.max(
+        0.1,
+        ((kf.scaleX ?? 1) + (kf.scaleY ?? 1) + (kf.scaleZ ?? 1)) / 3
+      );
+      const resolvedPropAct = resolvePropActionAtFrame(prop, evalFrame);
+      const rig = propRigsRef.current.get(prop.id);
+      const actNorm = resolvedPropAct.action.trim().toLowerCase();
+      const matchedActionMeta =
+        resolvedPropAct.anid !== undefined
+          ? rig?.template.actions.find((a) => a.anid === resolvedPropAct.anid)
+          : rig?.template.actions.find((a) => a.name.trim().toLowerCase() === actNorm);
+
+      if (matchedActionMeta || resolvedPropAct.anid !== undefined) {
+        const targetAnid = matchedActionMeta?.anid ?? resolvedPropAct.anid ?? 0;
+        const parsedPropActn =
+          activeActionsRef.current.get(`${prop.id}:${targetAnid}`) ||
+          rig?.template.actionCache.get(targetAnid) ||
+          rig?.template.actionCache.get(0);
+        if (!parsedPropActn || parsedPropActn.cels.length === 0) {
+          return 2.5 * uniformScale;
+        }
+        const localCelFrame = resolvedPropAct.freeze
+          ? resolvedPropAct.celOffset
+          : resolvedPropAct.celOffset + Math.max(0, evalFrame - resolvedPropAct.startFrame);
+        const count = parsedPropActn.cels.length;
+        const icel = ((Math.floor(localCelFrame) % count) + count) % count;
+        const celDwr = parsedPropActn.cels[icel]?.dwr ?? 2.5;
+        return Math.max(0, celDwr) * uniformScale;
+      }
+
+      return 2.5 * uniformScale;
+    }
+
+    if (type === 'tdt') {
+      const tdt = (curScene.tdtTexts || []).find((t) => t.id === entityId);
+      if (!tdt) return 0;
+      const kf = resolveInterpolatedKeyframe(tdt.keyframes, evalFrame, undefined, false);
+      const uniformScale = Math.max(
+        0.1,
+        ((kf.scaleX ?? 1) + (kf.scaleY ?? 1) + (kf.scaleZ ?? 1)) / 3
+      );
+      const resolvedTdtAct = resolveTdtActionAtFrame(tdt, evalFrame);
+      const name = resolvedTdtAct.action.trim().toLowerCase();
+      if (name.startsWith('walk')) return 1.0 * uniformScale; // TDT.CPP kdwrStepWalk
+      return 5.0 * uniformScale; // TDT.CPP kdwrStep (all other actions including At Rest)
+    }
+
+    return 0;
+  };
+
+  /**
+   * Advances `dragLiveWorldPosRef` toward `pointerTargetWorldRef` capped by `cel.dwr`
+   * for the active frame, preserving diagonal/forward/backward/left/right direction vectors.
+   */
+  const stepEntityTowardPointerTarget = (
+    entityId: string,
+    type: StageEntityType,
+    evalFrame: number
+  ): KeyframePosition => {
+    const cur = dragLiveWorldPosRef.current;
+    const aim = pointerTargetWorldRef.current;
+    const targetObj: THREE.Object3D | undefined =
+      actorRigsRef.current.get(entityId)?.root ||
+      propRigsRef.current.get(entityId)?.root ||
+      tdtGroupsRef.current.get(entityId);
+
+    let nextX = cur.x;
+    let nextY = cur.y;
+    let nextZ = cur.z;
+    const nextRotX = rotateModeRef.current ? aim.rotX : cur.rotX;
+    let nextRotY = rotateModeRef.current ? aim.rotY : cur.rotY;
+    const nextRotZ = rotateModeRef.current ? aim.rotZ : cur.rotZ;
+
+    if (!rotateModeRef.current) {
+      const maxStep = resolveActionSpeedForEntity(entityId, type, evalFrame);
+      const dx = aim.x - cur.x;
+      const dy = moveUpDownModeRef.current ? aim.y - cur.y : 0;
+      const dz = aim.z - cur.z;
+      const distToAim = Math.hypot(dx, dy, dz);
+
+      if (maxStep > 0 && distToAim > 0.02) {
+        const stepDist = Math.min(maxStep, distToAim);
+        const ratio = stepDist / distToAim;
+        nextX = cur.x + dx * ratio;
+        nextY = cur.y + dy * ratio;
+        nextZ = cur.z + dz * ratio;
+
+        if (type === 'actor' && !moveUpDownModeRef.current && stepDist > 0.05) {
+          const hdx = nextX - lastHeadingPosRef.current.x;
+          const hdz = nextZ - lastHeadingPosRef.current.z;
+          if (Math.hypot(hdx, hdz) > 0.14) {
+            const targetHeading = Math.atan2(hdx, hdz);
+            nextRotY = lerpShortestAngle(cur.rotY, targetHeading, 0.72);
+            lastHeadingPosRef.current = { x: nextX, z: nextZ };
+          }
+        }
+      }
+    }
+
+    dragLiveWorldPosRef.current = {
+      x: nextX,
+      y: nextY,
+      z: nextZ,
+      rotX: nextRotX,
+      rotY: nextRotY,
+      rotZ: nextRotZ,
+    };
+
+    if (targetObj) {
+      targetObj.position.set(nextX, nextY, nextZ);
+      targetObj.rotation.set(nextRotX, nextRotY, nextRotZ, 'YXZ');
+      if (yellowOutlineBoxRef.current?.visible) {
+        yellowOutlineBoxRef.current.position.copy(targetObj.position).add(boxOffsetRef.current);
+      }
+    }
+
+    const storagePos = worldToStorage(
+      sceneDataRef.current,
+      bgViewRef.current,
+      nextX,
+      nextY,
+      nextZ,
+      nextRotY,
+      nextRotX,
+      nextRotZ
+    );
+    prevStoragePosRef.current = { x: storagePos.x, y: storagePos.y, z: storagePos.z };
+    return storagePos;
+  };
+
+  // Pointer Move: Ground XZ drag OR Up & Down XY drag OR 3D Rotate (X/Y/Z) + 6 FPS action-speed recording
   const handlePointerMove = (e: React.PointerEvent) => {
     if (!isDraggingRef.current || !dragEntityIdRef.current) return;
     e.preventDefault();
@@ -2167,166 +2340,82 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (_camForwardXZ.lengthSq() < 1e-6) _camForwardXZ.set(0, 0, -1);
     else _camForwardXZ.normalize();
 
-    const prevWorld = dragLiveWorldPosRef.current;
+    const prevBase = isRecordingMovementRef.current
+      ? pointerTargetWorldRef.current
+      : dragLiveWorldPosRef.current;
     const dist = Math.max(
       12,
       Math.hypot(
-        camera.position.x - prevWorld.x,
-        camera.position.y - prevWorld.y,
-        camera.position.z - prevWorld.z
+        camera.position.x - prevBase.x,
+        camera.position.y - prevBase.y,
+        camera.position.z - prevBase.z
       )
     );
     const fovRad = THREE.MathUtils.degToRad(camera.fov);
     const visHeight = 2 * dist * Math.tan(fovRad * 0.5);
     const visWidth = visHeight * camera.aspect;
 
-    let targetX = prevWorld.x;
-    let targetY = prevWorld.y;
-    let targetZ = prevWorld.z;
-    let rotX = prevWorld.rotX;
-    let rotY = prevWorld.rotY;
-    let rotZ = prevWorld.rotZ;
+    let targetX = prevBase.x;
+    let targetY = prevBase.y;
+    let targetZ = prevBase.z;
+    let rotX = prevBase.rotX;
+    let rotY = prevBase.rotY;
+    let rotZ = prevBase.rotZ;
 
     if (rotateModeRef.current) {
       // 3D Rotate Mode: horizontal rotates Y (turn Left/Right), vertical tilts X (pitch), Shift+drag rolls Z
       if (e.shiftKey) {
-        rotZ = prevWorld.rotZ - ddxPx * 0.018;
+        rotZ = prevBase.rotZ - ddxPx * 0.018;
       } else {
-        rotY = prevWorld.rotY + ddxPx * 0.018;
-        rotX = prevWorld.rotX + ddyPx * 0.018;
+        rotY = prevBase.rotY + ddxPx * 0.018;
+        rotX = prevBase.rotX + ddyPx * 0.018;
       }
     } else if (moveUpDownModeRef.current) {
       // Up & Down Mode: ONLY moves Up/Down (Y) + Left/Right (camRightXZ), NEVER Forward/Backwards!
       const moveRight = (ddxPx / rect.width) * visWidth * 0.88;
       const moveUp = (-ddyPx / rect.height) * visHeight * 0.88;
-      targetX = prevWorld.x + _camRightXZ.x * moveRight;
-      targetZ = prevWorld.z + _camRightXZ.z * moveRight;
-      targetY = prevWorld.y + moveUp;
+      targetX = prevBase.x + _camRightXZ.x * moveRight;
+      targetZ = prevBase.z + _camRightXZ.z * moveRight;
+      targetY = prevBase.y + moveUp;
     } else {
       const moveRight = (ddxPx / rect.width) * visWidth * 0.72;
       const moveFwd = (-ddyPx / rect.height) * Math.max(24, dist * 0.9);
-      targetX = prevWorld.x + _camRightXZ.x * moveRight + _camForwardXZ.x * moveFwd;
-      targetZ = prevWorld.z + _camRightXZ.z * moveRight + _camForwardXZ.z * moveFwd;
+      targetX = prevBase.x + _camRightXZ.x * moveRight + _camForwardXZ.x * moveFwd;
+      targetZ = prevBase.z + _camRightXZ.z * moveRight + _camForwardXZ.z * moveFwd;
     }
 
-    // Auto-orient heading during recorded ground movement (not in Rotate or Up/Down mode)
-    if (
-      type === 'actor' &&
-      isRecordingMovementRef.current &&
-      !moveUpDownModeRef.current &&
-      !rotateModeRef.current
-    ) {
-      const hdx = targetX - lastHeadingPosRef.current.x;
-      const hdz = targetZ - lastHeadingPosRef.current.z;
-      if (Math.hypot(hdx, hdz) > 0.22) {
-        const targetHeading = Math.atan2(hdx, hdz);
-        rotY = lerpShortestAngle(prevWorld.rotY, targetHeading, 0.72);
-        lastHeadingPosRef.current = { x: targetX, z: targetZ };
+    pointerTargetWorldRef.current = { x: targetX, y: targetY, z: targetZ, rotX, rotY, rotZ };
+
+    if (!isRecordingMovementRef.current) {
+      const nextWorld = { x: targetX, y: targetY, z: targetZ, rotX, rotY, rotZ };
+      dragLiveWorldPosRef.current = nextWorld;
+      targetObj.position.set(targetX, targetY, targetZ);
+      targetObj.rotation.set(rotX, rotY, rotZ, 'YXZ');
+
+      if (yellowOutlineBoxRef.current?.visible) {
+        yellowOutlineBoxRef.current.position.copy(targetObj.position).add(boxOffsetRef.current);
       }
-    }
 
-    const nextWorld = { x: targetX, y: targetY, z: targetZ, rotX, rotY, rotZ };
-    dragLiveWorldPosRef.current = nextWorld;
-    targetObj.position.set(targetX, targetY, targetZ);
-    targetObj.rotation.set(rotX, rotY, rotZ, 'YXZ');
-
-    if (yellowOutlineBoxRef.current?.visible) {
-      yellowOutlineBoxRef.current.position.copy(targetObj.position).add(boxOffsetRef.current);
-    }
-
-    const nextStorage = worldToStorage(
-      sceneDataRef.current,
-      bgViewRef.current,
-      targetX,
-      targetY,
-      targetZ,
-      rotY,
-      rotX,
-      rotZ
-    );
-    const stepDeltaX = nextStorage.x - prevStoragePosRef.current.x;
-    const stepDeltaY = nextStorage.y - prevStoragePosRef.current.y;
-    const stepDeltaZ = nextStorage.z - prevStoragePosRef.current.z;
-    prevStoragePosRef.current = { x: nextStorage.x, y: nextStorage.y, z: nextStorage.z };
-
-    if (!hasStartedDragMoveRef.current) {
-      hasStartedDragMoveRef.current = true;
-      void sound3DMM.playUiWav('MOVE.WAV');
-
-      if (isRecordingMovementRef.current) {
-        const startFrame = recordingFrameRef.current;
-        const startStorage = worldToStorage(
-          sceneDataRef.current,
-          bgViewRef.current,
-          dragStartWorldPosRef.current.x,
-          dragStartWorldPosRef.current.y,
-          dragStartWorldPosRef.current.z,
-          dragStartWorldPosRef.current.rotY,
-          dragStartWorldPosRef.current.rotX,
-          dragStartWorldPosRef.current.rotZ
-        );
-        onBeginRecordingRef.current(entityId, type, startFrame, startStorage);
-
-        const firstNext = startFrame + 1;
-        recordingFrameRef.current = firstNext;
-        currentFrameRef.current = firstNext;
-        onRecordMovementStepRef.current(entityId, type, firstNext, nextStorage, true);
-
-        stopRecordingTimer();
-        recordingIntervalRef.current = window.setInterval(() => {
-          if (
-            !isDraggingRef.current ||
-            !isRecordingMovementRef.current ||
-            !dragEntityIdRef.current
-          ) {
-            stopRecordingTimer();
-            return;
-          }
-          const nf = recordingFrameRef.current + 1;
-          recordingFrameRef.current = nf;
-          currentFrameRef.current = nf;
-          const curLive = dragLiveWorldPosRef.current;
-          const liveStorage = worldToStorage(
-            sceneDataRef.current,
-            bgViewRef.current,
-            curLive.x,
-            curLive.y,
-            curLive.z,
-            curLive.rotY,
-            curLive.rotX,
-            curLive.rotZ
-          );
-          onRecordMovementStepRef.current(
-            dragEntityIdRef.current,
-            dragEntityTypeRef.current || 'actor',
-            nf,
-            liveStorage,
-            true
-          );
-        }, 1000 / 6); // Authentic 6 FPS motion/rotation recording
-      } else {
-        onMoveEntityAtFrameRef.current(
-          entityId,
-          type,
-          currentFrameRef.current,
-          nextStorage,
-          stepDeltaX,
-          stepDeltaY,
-          stepDeltaZ
-        );
-      }
-      return;
-    }
-
-    if (isRecordingMovementRef.current) {
-      onRecordMovementStepRef.current(
-        entityId,
-        type,
-        recordingFrameRef.current,
-        nextStorage,
-        false
+      const nextStorage = worldToStorage(
+        sceneDataRef.current,
+        bgViewRef.current,
+        targetX,
+        targetY,
+        targetZ,
+        rotY,
+        rotX,
+        rotZ
       );
-    } else {
+      const stepDeltaX = nextStorage.x - prevStoragePosRef.current.x;
+      const stepDeltaY = nextStorage.y - prevStoragePosRef.current.y;
+      const stepDeltaZ = nextStorage.z - prevStoragePosRef.current.z;
+      prevStoragePosRef.current = { x: nextStorage.x, y: nextStorage.y, z: nextStorage.z };
+
+      if (!hasStartedDragMoveRef.current) {
+        hasStartedDragMoveRef.current = true;
+        void sound3DMM.playUiWav('MOVE.WAV');
+      }
+
       onMoveEntityAtFrameRef.current(
         entityId,
         type,
@@ -2335,6 +2424,64 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         stepDeltaX,
         stepDeltaY,
         stepDeltaZ
+      );
+      return;
+    }
+
+    // Recording Movement Mode (6 FPS speed-limited by action cel.dwr)
+    if (!hasStartedDragMoveRef.current) {
+      hasStartedDragMoveRef.current = true;
+      void sound3DMM.playUiWav('MOVE.WAV');
+
+      const startFrame = recordingFrameRef.current;
+      const startStorage = worldToStorage(
+        sceneDataRef.current,
+        bgViewRef.current,
+        dragStartWorldPosRef.current.x,
+        dragStartWorldPosRef.current.y,
+        dragStartWorldPosRef.current.z,
+        dragStartWorldPosRef.current.rotY,
+        dragStartWorldPosRef.current.rotX,
+        dragStartWorldPosRef.current.rotZ
+      );
+      onBeginRecordingRef.current(entityId, type, startFrame, startStorage);
+
+      const firstNext = startFrame + 1;
+      recordingFrameRef.current = firstNext;
+      currentFrameRef.current = firstNext;
+      const firstStorage = stepEntityTowardPointerTarget(entityId, type, firstNext);
+      onRecordMovementStepRef.current(entityId, type, firstNext, firstStorage, true);
+
+      stopRecordingTimer();
+      recordingIntervalRef.current = window.setInterval(() => {
+        if (
+          !isDraggingRef.current ||
+          !isRecordingMovementRef.current ||
+          !dragEntityIdRef.current
+        ) {
+          stopRecordingTimer();
+          return;
+        }
+        const nf = recordingFrameRef.current + 1;
+        recordingFrameRef.current = nf;
+        currentFrameRef.current = nf;
+        const activeId = dragEntityIdRef.current;
+        const activeType = dragEntityTypeRef.current || 'actor';
+        const stepStorage = stepEntityTowardPointerTarget(activeId, activeType, nf);
+        onRecordMovementStepRef.current(activeId, activeType, nf, stepStorage, true);
+      }, 1000 / 6); // Authentic 6 FPS motion/rotation recording
+      return;
+    }
+
+    // While in Rotate mode during recording, update rotation responsiveness immediately on pointer move
+    if (rotateModeRef.current) {
+      const stepStorage = stepEntityTowardPointerTarget(entityId, type, recordingFrameRef.current);
+      onRecordMovementStepRef.current(
+        entityId,
+        type,
+        recordingFrameRef.current,
+        stepStorage,
+        false
       );
     }
   };

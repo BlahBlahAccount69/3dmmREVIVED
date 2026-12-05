@@ -694,7 +694,14 @@ class Sound3DMMManager {
 
   public async extractSoundItemCueData(
     item: CatalogSoundItem
-  ): Promise<{ audioData: string; midiData?: string; isMidi: boolean; isCustomAudio: boolean; name?: string } | null> {
+  ): Promise<{
+    audioData: string;
+    midiData?: string;
+    isMidi: boolean;
+    isCustomAudio: boolean;
+    category: 'sfx' | 'speech' | 'music';
+    name?: string;
+  } | null> {
     if (item.midiFileUrl) {
       const res = await fetch(assetUrl(item.midiFileUrl));
       if (!res.ok) return null;
@@ -704,6 +711,7 @@ class Sound3DMMManager {
         midiData: `data:audio/midi;base64,${bytesToBase64(bytes)}`,
         isMidi: true,
         isCustomAudio: true,
+        category: 'music',
         name: item.name,
       };
     }
@@ -711,11 +719,20 @@ class Sound3DMMManager {
       const sampleChunky = await this.getSampleArchive(item.sampleFile);
       const ex = await this.extractMsndCueData(item.msndCno, sampleChunky);
       if (!ex) return null;
-      return { ...ex, isCustomAudio: true, name: item.name || ex.name };
+      return {
+        ...ex,
+        isCustomAudio: true,
+        category: item.category || ex.category,
+        name: item.name || ex.name,
+      };
     }
     const ex = await this.extractMsndCueData(item.msndCno);
     if (!ex) return null;
-    return { ...ex, isCustomAudio: false };
+    return {
+      ...ex,
+      isCustomAudio: false,
+      category: item.category || ex.category,
+    };
   }
 
   public async previewCatalogItem(item: CatalogSoundItem) {
@@ -738,15 +755,23 @@ class Sound3DMMManager {
 
   /**
    * Resolves an MSND chunk from either an embedded .3MM ChunkyFile or SNDS.3CN,
-   * supporting BOTH WAVE (SFX/Speech) and MIDS (MIDI Music) chunks.
+   * supporting BOTH WAVE (SFX/Speech) and MIDS (MIDI Music) chunks, plus MSND sty category.
    */
   public async extractMsndCueData(
     msndCno: number,
     customChunky?: ChunkyFile
-  ): Promise<{ audioData: string; midiData?: string; isMidi: boolean; name?: string } | null> {
+  ): Promise<{
+    audioData: string;
+    midiData?: string;
+    isMidi: boolean;
+    category: 'sfx' | 'speech' | 'music';
+    isEmbeddedInMovie: boolean;
+    name?: string;
+  } | null> {
     try {
       let archive: ChunkyFile | null = null;
       let msndMeta = customChunky?.getChunkMeta('MSND', msndCno);
+      const isEmbeddedInMovie = Boolean(msndMeta && customChunky);
       if (msndMeta && customChunky) {
         archive = customChunky;
       } else {
@@ -756,23 +781,61 @@ class Sound3DMMManager {
       }
       if (!msndMeta || !archive) return null;
 
-      const waveKid = archive.findKid(msndMeta, 'WAVE');
-      if (waveKid) {
-        const raw = await archive.readChunk('WAVE', waveKid.cno);
-        const audioData = wavBytesToDataUrlSync(raw);
-        return { audioData, isMidi: false, name: msndMeta.name };
+      let sty = 0;
+      try {
+        const msndRaw = await archive.readChunk('MSND', msndMeta.cno);
+        if (msndRaw.length >= 8) {
+          sty = new DataView(msndRaw.buffer, msndRaw.byteOffset, msndRaw.byteLength).getInt32(4, true);
+        }
+      } catch {
+        // fallback below
       }
 
       const midsKid = archive.findKid(msndMeta, 'MIDS');
       if (midsKid) {
         const raw = await archive.readChunk('MIDS', midsKid.cno);
         const midiData = `data:audio/x-3dmm-mids;base64,${bytesToBase64(raw)}`;
-        return { audioData: '', midiData, isMidi: true, name: msndMeta.name };
+        return {
+          audioData: '',
+          midiData,
+          isMidi: true,
+          category: 'music',
+          isEmbeddedInMovie,
+          name: msndMeta.name,
+        };
+      }
+
+      const waveKid = archive.findKid(msndMeta, 'WAVE');
+      if (waveKid) {
+        const raw = await archive.readChunk('WAVE', waveKid.cno);
+        const audioData = wavBytesToDataUrlSync(raw);
+        const category: 'sfx' | 'speech' | 'music' =
+          sty === 2 ? 'sfx' : sty === 4 ? 'music' : 'speech';
+        return {
+          audioData,
+          isMidi: false,
+          category,
+          isEmbeddedInMovie,
+          name: msndMeta.name,
+        };
       }
 
       return null;
     } catch {
       return null;
+    }
+  }
+
+  public async playMidiDataUrl(midiDataUrl: string, loop = false) {
+    try {
+      const ctx = await this.ensureReadyCtx();
+      midiPlayer.playMidsBytes(base64ToBytes(midiDataUrl), {
+        loop,
+        audioCtx: ctx,
+        forceRestart: true,
+      });
+    } catch {
+      // ignore preview error
     }
   }
 
@@ -963,23 +1026,25 @@ class Sound3DMMManager {
   }
 
   /**
-   * Imports and 8-bit bitcrushes a custom audio file (22050Hz mono 8-bit PCM WAV) to match 3DMM audio,
-   * returning a base64 DataURL ready to save directly into the single .3mm.json file.
+   * Imports and formats a custom voice or sound effect matching original 3DMM
+   * (`microsoft/Microsoft-3D-Movie-Maker` MSND.CPP `MSND::FCopyWave` + ESL.CPP):
+   * 11,025 Hz, Mono, 8-bit PCM compressed with Microsoft ADPCM (unless 8-bit PCM is smaller).
    */
   public async bitcrushAudioFile(file: File): Promise<string> {
-    return this.bitcrushAudioBlob(file, 15.0);
+    return this.bitcrushAudioBlob(file, 30.0);
   }
 
   /**
-   * Decodes and bitcrushes any audio Blob (recorded voice or uploaded clip) to authentic
-   * 22050Hz mono 8-bit PCM WAV DataURL so it plays everywhere and packs directly into .3mm MSND chunks.
+   * Decodes and formats any audio Blob (recorded voice or uploaded clip) to authentic
+   * 11,025 Hz Mono 8-bit -> Microsoft ADPCM RIFF WAV DataURL matching original 3DMM MSND chunks.
    */
   public async bitcrushAudioBlob(blob: Blob, maxSeconds = 30.0): Promise<string> {
     const ctx = this.ensureCtx();
     const arrayBuffer = await blob.arrayBuffer();
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
 
-    const targetRate = 22050;
+    // Authentic 3DMM format from SRC/ENGINE/MSND.CPP & SREC.CPP: 11,025 Hz, Mono
+    const targetRate = 11025;
     const duration = Math.max(0.1, Math.min(audioBuffer.duration, maxSeconds));
     const offlineCtx = new OfflineAudioContext(1, Math.max(1, Math.floor(targetRate * duration)), targetRate);
     const source = offlineCtx.createBufferSource();
@@ -987,52 +1052,209 @@ class Sound3DMMManager {
     source.connect(offlineCtx.destination);
     source.start(0);
     const resampled = await offlineCtx.startRendering();
-    const wavBlob = encodeAudioBufferToWav(resampled, true);
+    const wavBlob = encodeAudioBufferTo3dmmWav(resampled);
     return blobToBase64(wavBlob);
   }
 }
 
-function encodeAudioBufferToWav(buffer: AudioBuffer, eightBit: boolean): Blob {
-  const samples = buffer.getChannelData(0);
-  const sampleRate = buffer.sampleRate;
-  const len = samples.length;
-  const bytesPerSample = eightBit ? 1 : 2;
-  const dataSize = len * bytesPerSample;
-  const out = new ArrayBuffer(44 + dataSize);
-  const dv = new DataView(out);
+const MS_ADPCM_STANDARD_COEFFS: readonly [number, number][] = [
+  [256, 0],
+  [512, -256],
+  [0, 0],
+  [192, 64],
+  [240, 0],
+  [460, -208],
+  [392, -232],
+];
 
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i));
-  };
+function writeAsciiStr(dv: DataView, off: number, s: string) {
+  for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i));
+}
 
-  writeStr(0, 'RIFF');
-  dv.setUint32(4, 36 + dataSize, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
+function encode8BitPcmWavBytes(u8Samples: Uint8Array, sampleRate: number): Uint8Array {
+  const dataSize = u8Samples.length;
+  const paddedData = dataSize + (dataSize & 1);
+  const out = new Uint8Array(44 + paddedData);
+  const dv = new DataView(out.buffer);
+
+  writeAsciiStr(dv, 0, 'RIFF');
+  dv.setUint32(4, 36 + paddedData, true);
+  writeAsciiStr(dv, 8, 'WAVE');
+  writeAsciiStr(dv, 12, 'fmt ');
   dv.setUint32(16, 16, true);
-  dv.setUint16(20, 1, true); // PCM
-  dv.setUint16(22, 1, true); // mono
+  dv.setUint16(20, 1, true); // WAVE_FORMAT_PCM
+  dv.setUint16(22, 1, true); // Mono
   dv.setUint32(24, sampleRate, true);
-  dv.setUint32(28, sampleRate * bytesPerSample, true);
-  dv.setUint16(32, bytesPerSample, true);
-  dv.setUint16(34, eightBit ? 8 : 16, true);
-  writeStr(36, 'data');
+  dv.setUint32(28, sampleRate, true);
+  dv.setUint16(32, 1, true); // nBlockAlign = 1
+  dv.setUint16(34, 8, true); // 8-bit
+  writeAsciiStr(dv, 36, 'data');
   dv.setUint32(40, dataSize, true);
+  out.set(u8Samples, 44);
+  return out;
+}
 
-  if (eightBit) {
-    for (let i = 0; i < len; i++) {
-      const clamped = Math.max(-1, Math.min(1, samples[i]));
-      const quantized = Math.round(((clamped + 1) * 0.5) * 255);
-      dv.setUint8(44 + i, Math.max(0, Math.min(255, quantized)));
-    }
-  } else {
-    for (let i = 0; i < len; i++) {
-      const clamped = Math.max(-1, Math.min(1, samples[i]));
-      dv.setInt16(44 + i * 2, Math.round(clamped * 32767), true);
-    }
+function encodeMsAdpcmWavBytes(u8Samples: Uint8Array, sampleRate: number): Uint8Array {
+  const totalSamples = u8Samples.length;
+  // Convert 11,025 Hz 8-bit unsigned PCM -> centered 16-bit PCM (exact MSND::FCopyWave step)
+  const pcm16 = new Int16Array(totalSamples);
+  for (let i = 0; i < totalSamples; i++) {
+    pcm16[i] = (u8Samples[i] - 128) << 8;
   }
 
-  return new Blob([out], { type: 'audio/wav' });
+  // Standard Mono 11,025 Hz MS-ADPCM block geometry: 256-byte blocks -> 500 samples/block
+  const nBlockAlign = 256;
+  const samplesPerBlock = (nBlockAlign - 7) * 2 + 2; // 500
+  const numBlocks = Math.max(1, Math.ceil(totalSamples / samplesPerBlock));
+  const packedBlocks: Uint8Array[] = [];
+  let totalDataBytes = 0;
+
+  const paddedBlock = new Int16Array(samplesPerBlock);
+  const bestNibbles = new Uint8Array(samplesPerBlock - 2);
+  const trialNibbles = new Uint8Array(samplesPerBlock - 2);
+
+  for (let b = 0; b < numBlocks; b++) {
+    const start = b * samplesPerBlock;
+    const count = Math.min(samplesPerBlock, totalSamples - start);
+    const isFull = count === samplesPerBlock;
+
+    for (let i = 0; i < count; i++) paddedBlock[i] = pcm16[start + i];
+    const fillVal = count > 0 ? paddedBlock[count - 1] : 0;
+    for (let i = count; i < samplesPerBlock; i++) paddedBlock[i] = fillVal;
+
+    // Even-aligned nibble count for partial tail block (minimum 2 initial samples)
+    const blockSamples = Math.max(2, isFull ? samplesPerBlock : count + (count & 1));
+    const blockBytesLen = 7 + ((blockSamples - 2) >> 1);
+
+    const samp2Init = paddedBlock[0];
+    const samp1Init = paddedBlock[1];
+
+    // Estimate starting step delta from mean adjacent diff over the first 16 samples
+    let avgDiff = 0;
+    const estSpan = Math.min(blockSamples - 1, 16);
+    for (let i = 1; i <= estSpan; i++) {
+      avgDiff += Math.abs(paddedBlock[i] - paddedBlock[i - 1]);
+    }
+    const baseDelta = Math.max(16, Math.min(4096, Math.round((avgDiff / Math.max(1, estSpan)) * 0.45)));
+
+    let bestPred = 0;
+    let bestErr = Infinity;
+    let bestDeltaInit = baseDelta;
+
+    for (let pIdx = 0; pIdx < MS_ADPCM_STANDARD_COEFFS.length; pIdx++) {
+      const [c1, c2] = MS_ADPCM_STANDARD_COEFFS[pIdx];
+      let s1 = samp1Init;
+      let s2 = samp2Init;
+      let delta = baseDelta;
+      let errSum = 0;
+
+      for (let i = 2; i < blockSamples; i++) {
+        const target = paddedBlock[i];
+        const pred = Math.trunc((s1 * c1 + s2 * c2) / 256);
+        let q = Math.round((target - pred) / delta);
+        if (q > 7) q = 7;
+        else if (q < -8) q = -8;
+        const nib = q < 0 ? q + 16 : q;
+        trialNibbles[i - 2] = nib;
+
+        let recon = pred + q * delta;
+        if (recon > 32767) recon = 32767;
+        else if (recon < -32768) recon = -32768;
+
+        const diff = target - recon;
+        errSum += diff * diff;
+        s2 = s1;
+        s1 = recon;
+        delta = Math.max(16, Math.trunc((MS_ADPCM_ADAPTATION[nib] * delta) / 256));
+      }
+
+      if (errSum < bestErr) {
+        bestErr = errSum;
+        bestPred = pIdx;
+        bestDeltaInit = baseDelta;
+        bestNibbles.set(trialNibbles.subarray(0, blockSamples - 2));
+      }
+    }
+
+    const blk = new Uint8Array(blockBytesLen);
+    const bdv = new DataView(blk.buffer);
+    blk[0] = bestPred;
+    bdv.setInt16(1, bestDeltaInit, true);
+    bdv.setInt16(3, samp1Init, true);
+    bdv.setInt16(5, samp2Init, true);
+
+    let bp = 7;
+    for (let i = 0; i < blockSamples - 2; i += 2) {
+      blk[bp++] = ((bestNibbles[i] & 0x0f) << 4) | (bestNibbles[i + 1] & 0x0f);
+    }
+
+    packedBlocks.push(blk);
+    totalDataBytes += blockBytesLen;
+  }
+
+  // RIFF (12) + fmt (58) + fact (12) + data (8 + paddedData)
+  const paddedData = totalDataBytes + (totalDataBytes & 1);
+  const out = new Uint8Array(90 + paddedData);
+  const dv = new DataView(out.buffer);
+
+  writeAsciiStr(dv, 0, 'RIFF');
+  dv.setUint32(4, 82 + paddedData, true);
+  writeAsciiStr(dv, 8, 'WAVE');
+
+  // 'fmt ' chunk (50 bytes = WAVEFORMATEX(18) + wSamplesPerBlock(2) + wNumCoef(2) + COEF[7](28))
+  writeAsciiStr(dv, 12, 'fmt ');
+  dv.setUint32(16, 50, true);
+  dv.setUint16(20, 2, true); // WAVE_FORMAT_ADPCM
+  dv.setUint16(22, 1, true); // Mono
+  dv.setUint32(24, sampleRate, true); // 11,025 Hz
+  dv.setUint32(28, Math.floor((sampleRate * nBlockAlign) / samplesPerBlock), true);
+  dv.setUint16(32, nBlockAlign, true);
+  dv.setUint16(34, 4, true); // 4-bit ADPCM
+  dv.setUint16(36, 32, true); // cbSize
+  dv.setUint16(38, samplesPerBlock, true);
+  dv.setUint16(40, MS_ADPCM_STANDARD_COEFFS.length, true);
+  for (let i = 0; i < MS_ADPCM_STANDARD_COEFFS.length; i++) {
+    dv.setInt16(42 + i * 4, MS_ADPCM_STANDARD_COEFFS[i][0], true);
+    dv.setInt16(44 + i * 4, MS_ADPCM_STANDARD_COEFFS[i][1], true);
+  }
+
+  // 'fact' chunk (required by RIFF spec & 3DMM for non-PCM codecs)
+  writeAsciiStr(dv, 70, 'fact');
+  dv.setUint32(74, 4, true);
+  dv.setUint32(78, totalSamples, true);
+
+  // 'data' chunk
+  writeAsciiStr(dv, 82, 'data');
+  dv.setUint32(86, totalDataBytes, true);
+  let writeOff = 90;
+  for (const blk of packedBlocks) {
+    out.set(blk, writeOff);
+    writeOff += blk.length;
+  }
+  return out;
+}
+
+/**
+ * Formats audio exactly like original Microsoft 3D Movie Maker (MSND::FCopyWave):
+ * converts to 11,025 Hz Mono 8-bit PCM, compresses via Microsoft ADPCM (wFormatTag = 2),
+ * and keeps ADPCM when smaller than 8-bit PCM (falling back to 11,025 Hz 8-bit PCM otherwise).
+ */
+function encodeAudioBufferTo3dmmWav(buffer: AudioBuffer): Blob {
+  const samples = buffer.getChannelData(0);
+  const sampleRate = buffer.sampleRate || 11025;
+  const len = samples.length;
+  const u8 = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    u8[i] = Math.max(0, Math.min(255, Math.round((clamped + 1) * 0.5 * 255)));
+  }
+
+  const pcm8Bytes = encode8BitPcmWavBytes(u8, sampleRate);
+  const adpcmBytes = encodeMsAdpcmWavBytes(u8, sampleRate);
+  const chosen = adpcmBytes.length < pcm8Bytes.length ? adpcmBytes : pcm8Bytes;
+  const copy = new Uint8Array(chosen.byteLength);
+  copy.set(chosen);
+  return new Blob([copy.buffer], { type: 'audio/wav' });
 }
 
 function blobToBase64(blob: Blob): Promise<string> {

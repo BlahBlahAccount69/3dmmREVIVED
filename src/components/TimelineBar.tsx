@@ -35,7 +35,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   cameraCuts,
   onDeleteAudioCue,
 }) => {
-  const currentAudioCue = audioCues.find((a) => a.frame === currentFrame);
+  const currentFrameCues = audioCues.filter((a) => a.frame === currentFrame);
 
   return (
     <div className="bg-[#2c1557] border-t-2 border-[#8c63dc] p-2 flex flex-col gap-1.5 text-xs text-slate-100 select-none shrink-0 min-w-0">
@@ -112,19 +112,22 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
         </div>
 
         {/* Sound & MIDI Cue Controls */}
-        <div className="flex items-center gap-1.5 max-w-full min-w-0">
-          {currentAudioCue ? (
-            <div className="bg-[#3b206f] border-2 border-amber-400 px-2 py-0.5 flex items-center gap-1.5 text-[11px] max-w-full min-w-0">
-              {currentAudioCue.isMidi ? (
+        <div className="flex flex-wrap items-center gap-1.5 max-w-full min-w-0">
+          {currentFrameCues.map((cue) => (
+            <div
+              key={cue.id}
+              className="bg-[#3b206f] border-2 border-amber-400 px-2 py-0.5 flex items-center gap-1.5 text-[11px] max-w-full min-w-0"
+            >
+              {cue.isMidi ? (
                 <img src={assetUrl('3dmm/bmp/3NOTE.BMP')} alt="" className="h-4 w-auto object-contain image-rendering-pixelated" />
               ) : (
                 <Volume2 size={12} className="text-amber-300" />
               )}
-              <span className="font-bold truncate max-w-[160px] text-amber-100">
-                {currentAudioCue.filename}
+              <span className="font-bold truncate max-w-[140px] text-amber-100">
+                {cue.filename}
               </span>
               <button
-                onClick={() => void sound3DMM.playCue(currentAudioCue)}
+                onClick={() => void sound3DMM.playCue(cue)}
                 className="text-cyan-300 hover:text-white p-0.5"
                 title="Preview Sound / MIDI"
               >
@@ -133,7 +136,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
               <button
                 onClick={() => {
                   void sound3DMM.playUiWav('REMACTR.WAV');
-                  onDeleteAudioCue(currentAudioCue.id);
+                  onDeleteAudioCue(cue.id);
                 }}
                 className="text-rose-400 hover:text-rose-300 p-0.5"
                 title="Remove Sound"
@@ -141,22 +144,21 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                 <Trash2 size={11} />
               </button>
             </div>
-          ) : (
-            <button
-              onClick={() => {
-                void sound3DMM.playUiWav('TBKOPEN.WAV');
-                onOpenAudioModal();
-              }}
-              className="studio-btn px-2.5 py-0.5 font-bold text-[11px] flex items-center gap-1.5 text-amber-200"
-            >
-              <img
-                src={assetUrl('3dmm/bmp/3NOTE.BMP')}
-                alt=""
-                className="h-4 w-auto object-contain image-rendering-pixelated"
-              />
-              <span>Add Sound / MIDI @ f{currentFrame}</span>
-            </button>
-          )}
+          ))}
+          <button
+            onClick={() => {
+              void sound3DMM.playUiWav('TBKOPEN.WAV');
+              onOpenAudioModal();
+            }}
+            className="studio-btn px-2.5 py-0.5 font-bold text-[11px] flex items-center gap-1.5 text-amber-200"
+          >
+            <img
+              src={assetUrl('3dmm/bmp/3NOTE.BMP')}
+              alt=""
+              className="h-4 w-auto object-contain image-rendering-pixelated"
+            />
+            <span>Add Sound / MIDI @ f{currentFrame}</span>
+          </button>
         </div>
       </div>
 

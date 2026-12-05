@@ -198,6 +198,7 @@ export async function loadOfficial3mmMovie(
             frame: 0,
             filename: `Scene Music #${msndCno}`,
             audioData: '',
+            category: 'music',
             loop: fLoop,
             msndCno,
           });
@@ -248,6 +249,8 @@ export async function loadOfficial3mmMovie(
           if (cnoList.length === 1) {
             const msndCno = cnoList[0];
             const isStopper = msndCno === 20479 || msndCno === 12707;
+            const styCategory: 'sfx' | 'speech' | 'music' =
+              sty === 4 || msndCno === 20479 ? 'music' : sty === 2 ? 'sfx' : 'speech';
             audios.push({
               id: `snd_${sIdx}_${i}_0`,
               frame: relFrame,
@@ -258,18 +261,22 @@ export async function loadOfficial3mmMovie(
                 : `${sty === 4 ? 'Music' : 'Sound'} #${msndCno}`,
               audioData: '',
               isMidi: sty === 4 || msndCno === 20479,
+              category: styCategory,
               loop: fLoop && !isStopper,
               msndCno,
               isStopper,
             });
           } else if (cnoList.length > 1) {
             // Multiple TAGC entries on a single SSE represent an ordered sequence/playlist
+            const styCategory: 'sfx' | 'speech' | 'music' =
+              sty === 4 ? 'music' : sty === 2 ? 'sfx' : 'speech';
             audios.push({
               id: `snd_${sIdx}_${i}_seq`,
               frame: relFrame,
               filename: `${sty === 4 ? 'Music Sequence' : 'Sound Sequence'} (${cnoList.length})`,
               audioData: '',
               isMidi: sty === 4,
+              category: styCategory,
               loop: fLoop,
               msndCno: cnoList[0],
               playlist: cnoList.map((cno) => ({ name: `${cno}`, msndCno: cno } as { audioData?: string; midiData?: string; isMidi?: boolean; name?: string; msndCno?: number })),
@@ -624,6 +631,8 @@ export async function loadOfficial3mmMovie(
               const msndCno = gg.dv.getUint32(e.varOffset + 40, true);
               if (!fNoSound && ctg === 'MSND') {
                 const isStopper = msndCno === 20479 || msndCno === 12707;
+                const styCategory: 'sfx' | 'speech' | 'music' =
+                  sty === 4 || msndCno === 20479 ? 'music' : sty === 2 ? 'sfx' : 'speech';
                 localAudios.push({
                   id: `asnd_${sIdx}_${aIdx}_${i}`,
                   frame: f,
@@ -634,6 +643,7 @@ export async function loadOfficial3mmMovie(
                     : `${inActorCat?.name || inPropCat?.name || 'Actor'} Sound #${msndCno}`,
                   audioData: '',
                   isMidi: sty === 4 || msndCno === 20479,
+                  category: styCategory,
                   loop: (fLoop || sty === 4) && !isStopper,
                   msndCno,
                   isStopper,
@@ -1168,6 +1178,10 @@ export async function loadOfficial3mmMovie(
           if (hydratedList.length > 0) {
             cue.playlist = hydratedList;
             cue.isMidi = Boolean(hydratedList[0].isMidi);
+            cue.category = hydratedList[0].category || cue.category;
+            if (hydratedList.some((h) => h.isEmbeddedInMovie)) {
+              cue.isCustomAudio = true;
+            }
             cue.midiData = hydratedList[0].midiData;
             cue.audioData = hydratedList[0].audioData || '';
             cue.filename = hydratedList.map((h) => h.name || '').filter(Boolean).join(' -> ') || cue.filename;
@@ -1183,6 +1197,10 @@ export async function loadOfficial3mmMovie(
             if (extracted.midiData) {
               cue.midiData = extracted.midiData;
               cue.isMidi = true;
+            }
+            cue.category = extracted.category || cue.category;
+            if (extracted.isEmbeddedInMovie) {
+              cue.isCustomAudio = true;
             }
             if (extracted.name) cue.filename = extracted.name;
             return cue;

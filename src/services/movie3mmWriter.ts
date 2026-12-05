@@ -614,6 +614,8 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
         Boolean(cue.isCustomAudio) ||
         targetMsndCno < 0 ||
         Boolean(cue.audioData && cue.audioData.includes('(8-bit)'));
+      const isMidiCue = Boolean(cue.midiData) || Boolean(cue.isMidi);
+      const sty = isMidiCue || cue.category === 'music' ? 4 : cue.category === 'sfx' ? 2 : 3;
 
       if (isCustomPayload && (cue.audioData || cue.midiData)) {
         const msndKids: ChunkKid[] = [];
@@ -641,7 +643,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
         msndHeader[2] = 3;
         msndHeader[3] = 3;
         const mdv = new DataView(msndHeader.buffer);
-        mdv.setInt32(4, isMidi ? 4 : 3, true); // sty
+        mdv.setInt32(4, sty, true); // sty: 2=sfx, 3=speech, 4=music
         mdv.setInt32(8, 1 << 16, true);
         mdv.setInt32(12, isMidi ? 1 : 0, true);
         targetMsndCno = builder.addChunk('MSND', msndHeader, cue.filename, msndKids);
@@ -652,7 +654,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
         const vb = new Uint8Array(36);
         const vdv = new DataView(vb.buffer);
         vdv.setInt32(0, 256, true); // vlm
-        vdv.setInt32(4, cue.isMidi ? 4 : 3, true); // sty
+        vdv.setInt32(4, sty, true); // sty
         vdv.setInt32(8, cue.loop ? 1 : 0, true); // fLoop
         vdv.setInt32(12, 1, true); // ctagc = 1
         vdv.setInt32(16, 0, true); // chid

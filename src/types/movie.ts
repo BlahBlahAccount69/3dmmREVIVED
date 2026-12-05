@@ -128,6 +128,7 @@ export interface ImportedAudioCue {
   midiData?: string; // Base64 Data URL for MIDS or SMF MIDI
   isMidi?: boolean;
   isCustomAudio?: boolean;
+  category?: 'sfx' | 'speech' | 'music';
   loop?: boolean;
   waitForFinish?: boolean;
   ttsVoice?: string;

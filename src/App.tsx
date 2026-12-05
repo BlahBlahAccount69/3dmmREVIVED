@@ -31,8 +31,12 @@ import { exportMovieTo3mmBytes } from './services/movie3mmWriter';
 import { CatalogSoundItem, sound3DMM } from './services/soundLibrary';
 import { generateAiMovie, generatePlotForMovie } from './services/aiMovieGenerator';
 import {
+  clearWatchedMovieStorage,
+  inferCueCategory,
   loadWatchedMovieFromStorage,
   saveWatchedMovieToStorage,
+  syncMovieCustomSoundsToStorage,
+  upsertCustomSoundInStorage,
 } from './services/watchedMovieStorage';
 import {
   LivePlayheadState,
@@ -137,6 +141,7 @@ export default function App() {
   const movieRef = useRef(movie);
   movieRef.current = movie;
   const isWatchedMovieActiveRef = useRef<boolean>(Boolean(restoredWatchedMovie));
+  const isFirstMovieRenderRef = useRef<boolean>(true);
   const playheadRef = useRef<LivePlayheadState>({
     sceneIndex: currentSceneIndex,
     frame: currentFrame,
@@ -153,19 +158,29 @@ export default function App() {
     playheadRef.current.scrollElapsedSec = 0;
   }
 
-  // Persist edits to the currently watched/restored movie and flush on tab hide/unload
+  // Persist active movie & custom sounds across edits, imports, sounds, and page reloads
   useEffect(() => {
-    if (!isWatchedMovieActiveRef.current || movie.scenes.length === 0) return;
+    if (isFirstMovieRenderRef.current) {
+      isFirstMovieRenderRef.current = false;
+      if (restoredWatchedMovie && restoredWatchedMovie.scenes.length > 0) {
+        syncMovieCustomSoundsToStorage(restoredWatchedMovie);
+      }
+      return;
+    }
+    if (movie.scenes.length === 0) return;
+    isWatchedMovieActiveRef.current = true;
     const timer = window.setTimeout(() => {
       saveWatchedMovieToStorage(movie);
-    }, 350);
+      syncMovieCustomSoundsToStorage(movie);
+    }, 250);
     return () => window.clearTimeout(timer);
-  }, [movie]);
+  }, [movie, restoredWatchedMovie]);
 
   useEffect(() => {
     const flushWatched = () => {
       if ((isWatchedMovieActiveRef.current || isPlaying) && movieRef.current.scenes.length > 0) {
         saveWatchedMovieToStorage(movieRef.current);
+        syncMovieCustomSoundsToStorage(movieRef.current);
       }
     };
     window.addEventListener('pagehide', flushWatched);
@@ -584,6 +599,7 @@ export default function App() {
     setMoveUpDownMode(false);
     setRotateMode(false);
     isWatchedMovieActiveRef.current = false;
+    clearWatchedMovieStorage();
     setMovie({
       title: 'Untitled Movie',
       scenes: [],
@@ -1695,15 +1711,20 @@ export default function App() {
 
   const handleAddAudioCue = (cue: ImportedAudioCue) => {
     if (!currentScene) return;
+    upsertCustomSoundInStorage(cue);
+    const nextCat = inferCueCategory(cue);
     const updated = [...movie.scenes];
     updated[currentSceneIndex] = {
       ...currentScene,
       audios: [
-        ...currentScene.audios.filter((a) => a.frame !== cue.frame || a.isMidi !== cue.isMidi),
+        ...currentScene.audios.filter((a) => a.frame !== cue.frame || inferCueCategory(a) !== nextCat),
         cue,
       ],
     };
-    setMovie({ ...movie, scenes: updated });
+    isWatchedMovieActiveRef.current = true;
+    const nextMovie = { ...movie, scenes: updated };
+    setMovie(nextMovie);
+    saveWatchedMovieToStorage(nextMovie);
     setStatusMessage(`Added "${cue.filename}" at Frame ${cue.frame}.`);
   };
 
@@ -1790,7 +1811,9 @@ export default function App() {
       clearTransition();
       setIsPlaying(false);
       void sound3DMM.playUiWav('FNEW.WAV');
-      isWatchedMovieActiveRef.current = false;
+      isWatchedMovieActiveRef.current = true;
+      saveWatchedMovieToStorage(loaded);
+      syncMovieCustomSoundsToStorage(loaded);
       setMovie(loaded);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -1853,7 +1876,9 @@ export default function App() {
       clearTransition();
       setIsPlaying(false);
       void sound3DMM.playUiWav('FNEW.WAV');
-      isWatchedMovieActiveRef.current = false;
+      isWatchedMovieActiveRef.current = true;
+      saveWatchedMovieToStorage(loaded);
+      syncMovieCustomSoundsToStorage(loaded);
       setMovie(loaded);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -1912,7 +1937,9 @@ export default function App() {
       sound3DMM.stopAll();
       clearTransition();
       setIsPlaying(false);
-      isWatchedMovieActiveRef.current = false;
+      isWatchedMovieActiveRef.current = true;
+      saveWatchedMovieToStorage(generated);
+      syncMovieCustomSoundsToStorage(generated);
       setMovie(generated);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -2557,6 +2584,7 @@ export default function App() {
         <AudioImportModal
           currentFrame={currentFrame}
           isOpen={isAudioModalOpen}
+          movie={movie}
           onClose={() => setIsAudioModalOpen(false)}
           onAddAudioCue={handleAddAudioCue}
         />

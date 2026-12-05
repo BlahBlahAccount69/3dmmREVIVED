@@ -1,32 +1,65 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ImportedAudioCue } from '../types/movie';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ImportedAudioCue, Movie } from '../types/movie';
+import { CatalogSoundItem, sound3DMM } from '../services/soundLibrary';
 import {
-  CatalogSoundItem,
-  sound3DMM,
-} from '../services/soundLibrary';
-import { Mic, Music, Play, RotateCcw, Square, Upload, Volume2 } from 'lucide-react';
+  inferCueCategory,
+  isCustomAudioCue,
+  loadCustomSoundsFromStorage,
+  removeCustomSoundFromStorage,
+  StoredCustomSound,
+  syncMovieCustomSoundsToStorage,
+  upsertCustomSoundInStorage,
+} from '../services/watchedMovieStorage';
+import { Mic, Music, Play, RotateCcw, Square, Trash2, Upload, Volume2 } from 'lucide-react';
 import { assetUrl } from '../utils/assetUrl';
 
 interface AudioImportModalProps {
   currentFrame: number;
   isOpen: boolean;
+  movie: Movie;
   onClose: () => void;
   onAddAudioCue: (cue: ImportedAudioCue) => void;
 }
 
+interface SectionCustomSound {
+  key: string;
+  storedId?: string;
+  name: string;
+  category: 'sfx' | 'speech' | 'music';
+  audioData: string;
+  midiData?: string;
+  isMidi?: boolean;
+  waitForFinish?: boolean;
+  fromCurrentMovie: boolean;
+}
+
 const MAX_RECORD_SECONDS = 30;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
 
 export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   currentFrame,
   isOpen,
+  movie,
   onClose,
   onAddAudioCue,
 }) => {
   const [tab, setTab] = useState<'sfx' | 'speech' | 'music' | 'record' | 'custom'>('sfx');
   const [catalog, setCatalog] = useState<CatalogSoundItem[]>([]);
+  const [savedCustomSounds, setSavedCustomSounds] = useState<StoredCustomSound[]>([]);
   const [search, setSearch] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Import custom audio category selector ('speech' | 'sfx' | 'music')
+  const [importCategory, setImportCategory] = useState<'speech' | 'sfx' | 'music'>('sfx');
 
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -86,7 +119,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
       cleanupRecordingResources(true);
       return;
     }
-    // Hide embedded sample .3MM voices & sounds from the manual user picker (AI director still uses them)
+    const synced = syncMovieCustomSoundsToStorage(movie);
+    setSavedCustomSounds(synced.length > 0 ? synced : loadCustomSoundsFromStorage());
+    // Hide embedded sample .3MM stock voices from catalog list (custom sounds in active movie appear via sectionCustomSounds)
     sound3DMM
       .loadSoundCatalog()
       .then((items) => setCatalog(items.filter((s) => !s.sampleFile && !s.aiOnly)))
@@ -94,18 +129,86 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     return () => {
       cleanupRecordingResources(true);
     };
-  }, [isOpen, cleanupRecordingResources]);
+  }, [isOpen, movie, cleanupRecordingResources]);
+
+  const allSectionCustomSounds = useMemo<SectionCustomSound[]>(() => {
+    const byKey = new Map<string, SectionCustomSound>();
+
+    const makeKey = (cat: 'sfx' | 'speech' | 'music', name: string, data: string) =>
+      `${cat}::${name.trim().toLowerCase()}::${data.length}:${data.slice(0, 48)}`;
+
+    // 1. Custom sounds currently inside the active movie
+    for (const sc of movie.scenes) {
+      for (const cue of sc.audios) {
+        if (!isCustomAudioCue(cue)) continue;
+        const payloadAudio = cue.audioData || cue.playlist?.find((p) => p.audioData)?.audioData || '';
+        const payloadMidi = cue.midiData || cue.playlist?.find((p) => p.midiData)?.midiData;
+        if (!payloadAudio && !payloadMidi) continue;
+        const category = inferCueCategory(cue);
+        const name = cue.filename || (category === 'music' ? 'Custom Music' : category === 'sfx' ? 'Custom SFX' : 'Custom Voice');
+        const sig = makeKey(category, name, payloadMidi || payloadAudio);
+        if (!byKey.has(sig)) {
+          byKey.set(sig, {
+            key: `mv_${cue.id}`,
+            name,
+            category,
+            audioData: payloadAudio,
+            midiData: payloadMidi,
+            isMidi: Boolean(cue.isMidi || payloadMidi),
+            waitForFinish: cue.waitForFinish,
+            fromCurrentMovie: true,
+          });
+        }
+      }
+    }
+
+    // 2. Saved custom sounds persisted in localStorage
+    for (const item of savedCustomSounds) {
+      const sig = makeKey(item.category, item.name, item.midiData || item.audioData);
+      const existing = byKey.get(sig);
+      if (existing) {
+        existing.storedId = item.id;
+      } else {
+        byKey.set(sig, {
+          key: `st_${item.id}`,
+          storedId: item.id,
+          name: item.name,
+          category: item.category,
+          audioData: item.audioData,
+          midiData: item.midiData,
+          isMidi: Boolean(item.isMidi || item.midiData),
+          waitForFinish: item.waitForFinish,
+          fromCurrentMovie: false,
+        });
+      }
+    }
+
+    return Array.from(byKey.values());
+  }, [movie, savedCustomSounds]);
 
   if (!isOpen) return null;
 
-  const filtered = catalog.filter(
+  const query = search.trim().toLowerCase();
+
+  const customByCategory = {
+    sfx: allSectionCustomSounds.filter((s) => s.category === 'sfx'),
+    speech: allSectionCustomSounds.filter((s) => s.category === 'speech'),
+    music: allSectionCustomSounds.filter((s) => s.category === 'music'),
+  };
+
+  const filteredCustom =
+    tab === 'sfx' || tab === 'speech' || tab === 'music'
+      ? customByCategory[tab].filter((s) => s.name.toLowerCase().includes(query))
+      : [];
+
+  const filteredCatalog = catalog.filter(
     (s) =>
       !s.sampleFile &&
       !s.aiOnly &&
       ((tab === 'sfx' && s.category === 'sfx') ||
         (tab === 'speech' && s.category === 'speech') ||
         (tab === 'music' && s.category === 'music')) &&
-      s.name.toLowerCase().includes(search.trim().toLowerCase())
+      s.name.toLowerCase().includes(query)
   );
 
   const handleSelectCatalogSound = async (item: CatalogSoundItem) => {
@@ -121,6 +224,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
         audioData: extracted?.audioData || '',
         midiData: extracted?.midiData,
         isMidi: item.isMidi || extracted?.isMidi,
+        category: item.category,
         isCustomAudio: isCustom,
         loop: item.isMidi,
         msndCno: isCustom ? undefined : item.msndCno,
@@ -134,24 +238,84 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     }
   };
 
+  const handlePreviewCustomSound = async (item: SectionCustomSound) => {
+    if (item.midiData) {
+      await sound3DMM.playMidiDataUrl(item.midiData, false);
+    } else if (item.audioData) {
+      await sound3DMM.playBase64Audio(`custom_prev_${item.key}`, item.audioData, false);
+    }
+  };
+
+  const handleSelectCustomSound = (item: SectionCustomSound) => {
+    const newCue: ImportedAudioCue = {
+      id: 'snd_' + Math.random().toString(36).substring(2, 9),
+      frame: currentFrame,
+      filename: item.name,
+      audioData: item.audioData,
+      ...(item.midiData ? { midiData: item.midiData } : {}),
+      isMidi: Boolean(item.isMidi || item.midiData),
+      category: item.category,
+      isCustomAudio: true,
+      loop: item.category === 'music',
+      ...(item.waitForFinish ? { waitForFinish: true } : {}),
+    };
+    setSavedCustomSounds(upsertCustomSoundInStorage(newCue));
+    onAddAudioCue(newCue);
+    void handlePreviewCustomSound(item);
+    onClose();
+  };
+
+  const handleDeleteSavedCustomSound = (storedId: string) => {
+    setSavedCustomSounds(removeCustomSoundFromStorage(storedId));
+  };
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setIsProcessing(true);
     setErrorMsg(null);
     try {
+      const lower = file.name.toLowerCase();
+      const isMidiUpload = lower.endsWith('.mid') || lower.endsWith('.midi');
+      if (isMidiUpload) {
+        const midiDataUrl = await readFileAsDataUrl(file);
+        const cleanName = file.name.replace(/\.(midi?|wav|mp3|ogg|webm|m4a)$/i, '') || 'Custom MIDI';
+        const cue: ImportedAudioCue = {
+          id: 'snd_' + Math.random().toString(36).substring(2, 9),
+          frame: currentFrame,
+          filename: cleanName,
+          audioData: '',
+          midiData: midiDataUrl,
+          isMidi: true,
+          category: 'music',
+          isCustomAudio: true,
+          loop: true,
+        };
+        setSavedCustomSounds(upsertCustomSoundInStorage(cue));
+        onAddAudioCue(cue);
+        void sound3DMM.playMidiDataUrl(midiDataUrl, false);
+        onClose();
+        return;
+      }
+
+      // Authentic 3DMM formatting: 11,025 Hz Mono 8-bit -> Microsoft ADPCM WAV
       const dataUrl = await sound3DMM.bitcrushAudioFile(file);
-      onAddAudioCue({
+      const cleanBase = file.name.replace(/\.(wav|mp3|ogg|webm|m4a|aac|flac)$/i, '') || file.name;
+      const cue: ImportedAudioCue = {
         id: 'snd_' + Math.random().toString(36).substring(2, 9),
         frame: currentFrame,
-        filename: `${file.name} (8-bit)`,
+        filename: `${cleanBase} (3DMM)`,
         audioData: dataUrl,
+        category: importCategory,
         isCustomAudio: true,
-      });
+        ...(importCategory === 'music' ? { loop: true } : {}),
+      };
+      setSavedCustomSounds(upsertCustomSoundInStorage(cue));
+      onAddAudioCue(cue);
       void sound3DMM.playBase64Audio('preview', dataUrl);
       onClose();
     } catch {
-      setErrorMsg('Could not decode audio file. Please pick a valid WAV, MP3, or OGG.');
+      setErrorMsg('Could not decode audio file. Please pick a valid WAV, MP3, OGG, or MIDI.');
     } finally {
       setIsProcessing(false);
     }
@@ -286,14 +450,17 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   const handleAddRecordedVoice = () => {
     if (!recordedDataUrl) return;
     const cleanName = voiceName.trim() || `Voice @ f${currentFrame}`;
-    onAddAudioCue({
+    const cue: ImportedAudioCue = {
       id: 'snd_' + Math.random().toString(36).substring(2, 9),
       frame: currentFrame,
       filename: cleanName,
       audioData: recordedDataUrl,
+      category: 'speech',
       isCustomAudio: true,
       waitForFinish: recordWaitForFinish,
-    });
+    };
+    setSavedCustomSounds(upsertCustomSoundInStorage(cue));
+    onAddAudioCue(cue);
     sound3DMM.stopAll();
     onClose();
   };
@@ -302,7 +469,14 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     if (isRecording) stopRecording();
     setErrorMsg(null);
     setTab(nextTab);
+    if (nextTab === 'sfx' || nextTab === 'speech' || nextTab === 'music') {
+      setImportCategory(nextTab);
+    }
   };
+
+  const sfxCount = catalog.filter((c) => c.category === 'sfx').length + customByCategory.sfx.length;
+  const speechCount = catalog.filter((c) => c.category === 'speech').length + customByCategory.speech.length;
+  const musicCount = catalog.filter((c) => c.category === 'music').length + customByCategory.music.length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
@@ -315,7 +489,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
               alt=""
               className="h-5 w-auto object-contain image-rendering-pixelated shrink-0"
             />
-            <span className="truncate">Add 3DMM Sound / Voice / MIDI at Frame {currentFrame}</span>
+            <span className="truncate">Add 3DMM Sound / Voice / Music at Frame {currentFrame}</span>
           </div>
           <button
             onClick={() => {
@@ -338,7 +512,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
               tab === 'sfx' ? 'bg-[#6b36c4] border-2 border-amber-300 text-white' : 'studio-btn text-purple-100'
             }`}
           >
-            🔊 Sound FX ({catalog.filter((c) => c.category === 'sfx').length})
+            🔊 Sound Effects ({sfxCount})
           </button>
           <button
             onClick={() => handleSwitchTab('speech')}
@@ -346,7 +520,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
               tab === 'speech' ? 'bg-[#6b36c4] border-2 border-amber-300 text-white' : 'studio-btn text-purple-100'
             }`}
           >
-            💬 Speech ({catalog.filter((c) => c.category === 'speech').length})
+            💬 Voices ({speechCount})
           </button>
           <button
             onClick={() => handleSwitchTab('music')}
@@ -354,7 +528,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
               tab === 'music' ? 'bg-emerald-700 border-2 border-amber-300 text-white' : 'studio-btn text-emerald-200'
             }`}
           >
-            🎵 MIDI ({catalog.filter((c) => c.category === 'music').length})
+            🎵 Music ({musicCount})
           </button>
           <button
             onClick={() => handleSwitchTab('record')}
@@ -378,7 +552,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
           {tab === 'record' ? (
             <div className="flex flex-col gap-3 py-1">
               <div className="studio-well p-2.5 text-purple-200 leading-relaxed">
-                Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). It is encoded as authentic 22kHz 8-bit 3DMM audio and packed into your saved <code className="text-amber-300">.3mm</code> movie!
+                Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). It is formatted to authentic 11,025 Hz Mono 8-bit / Microsoft ADPCM WAV, saved locally for your next visit, and packed into <code className="text-amber-300">.3mm</code>!
               </div>
 
               <div className="flex items-center gap-2">
@@ -443,14 +617,14 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
 
                 {isProcessing && (
                   <div className="text-amber-300 font-semibold">
-                    Converting voice to 22kHz 8-bit 3DMM WAV...
+                    Formatting voice to 11,025 Hz MS-ADPCM WAV...
                   </div>
                 )}
 
                 {recordedDataUrl && !isRecording && !isProcessing && (
                   <div className="w-full flex flex-col gap-2 border-t border-purple-900/70 pt-2.5">
                     <div className="flex items-center justify-between text-[11px] text-emerald-300">
-                      <span>Voice ready ({recordedDurationSec}s • 8-bit 3DMM WAV)</span>
+                      <span>Voice ready ({recordedDurationSec}s • 11kHz 3DMM ADPCM WAV)</span>
                       <button
                         type="button"
                         onClick={() => {
@@ -487,16 +661,56 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
           ) : tab === 'custom' ? (
             <div className="flex flex-col gap-3 py-2">
               <div className="studio-well p-2.5 text-purple-200 leading-relaxed">
-                Import any audio clip (WAV/MP3/OGG). It will be bitcrushed to authentic 22kHz 8-bit PCM WAV and embedded directly inside your saved <code className="text-amber-300">.3mm</code> movie!
+                Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Audio clips are converted to authentic 11,025 Hz Mono 8-bit PCM and compressed with Microsoft ADPCM matching original 3DMM, then saved locally &amp; placed in your chosen section.
               </div>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-bold text-amber-200">Save to Section:</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setImportCategory('speech')}
+                    className={`px-2 py-1.5 font-bold ${
+                      importCategory === 'speech'
+                        ? 'bg-[#6b36c4] border-2 border-amber-300 text-white'
+                        : 'studio-btn text-purple-200'
+                    }`}
+                  >
+                    💬 Voices
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportCategory('sfx')}
+                    className={`px-2 py-1.5 font-bold ${
+                      importCategory === 'sfx'
+                        ? 'bg-[#6b36c4] border-2 border-amber-300 text-white'
+                        : 'studio-btn text-purple-200'
+                    }`}
+                  >
+                    🔊 Sound Effects
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportCategory('music')}
+                    className={`px-2 py-1.5 font-bold ${
+                      importCategory === 'music'
+                        ? 'bg-emerald-700 border-2 border-amber-300 text-white'
+                        : 'studio-btn text-emerald-200'
+                    }`}
+                  >
+                    🎵 Music
+                  </button>
+                </div>
+              </div>
+
               <label className="studio-btn cursor-pointer p-4 flex flex-col items-center gap-2 text-center border-dashed border-2 border-amber-400">
                 <Upload size={22} className="text-amber-300" />
                 <span className="font-bold text-amber-200">
-                  {isProcessing ? 'Bitcrushing audio...' : 'Click to choose audio file'}
+                  {isProcessing ? 'Formatting to 11,025 Hz 3DMM ADPCM...' : 'Click to choose audio or .mid file'}
                 </span>
                 <input
                   type="file"
-                  accept="audio/*"
+                  accept="audio/*,.mid,.midi"
                   disabled={isProcessing}
                   onChange={handleFileChange}
                   className="hidden"
@@ -508,7 +722,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
               <div className="flex flex-wrap gap-1.5 shrink-0">
                 <input
                   type="text"
-                  placeholder="Search SOUND.3TH & SNDS.3CN..."
+                  placeholder="Search movie custom sounds & 3DMM catalog..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   className="studio-well flex-1 min-w-0 px-2.5 py-1.5 text-white text-xs focus:outline-none"
@@ -524,8 +738,61 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                   </button>
                 )}
               </div>
+
               <div className="overflow-y-auto flex-1 min-h-0 max-h-64 flex flex-col gap-1 pr-1">
-                {filtered.map((item) => (
+                {filteredCustom.length > 0 && (
+                  <div className="flex flex-col gap-1 mb-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300 px-1 pt-0.5">
+                      Custom &amp; Movie {tab === 'sfx' ? 'Sound Effects' : tab === 'speech' ? 'Voices' : 'Music'}
+                    </div>
+                    {filteredCustom.map((item) => (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between bg-[#2b1457] border border-amber-500/60 px-2.5 py-1.5 gap-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {item.isMidi ? (
+                            <Music size={13} className="text-emerald-300 shrink-0" />
+                          ) : (
+                            <Volume2 size={13} className="text-amber-300 shrink-0" />
+                          )}
+                          <span className="truncate font-semibold text-amber-100">{item.name}</span>
+                          <span className="text-[10px] px-1 py-0.5 bg-purple-950/90 border border-purple-700 text-purple-200 shrink-0">
+                            {item.fromCurrentMovie ? 'Movie' : 'Saved'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => void handlePreviewCustomSound(item)}
+                            className="studio-btn px-2 py-0.5 text-[11px] flex items-center gap-1"
+                            title="Preview"
+                          >
+                            <Play size={10} fill="currentColor" />
+                            <span>Play</span>
+                          </button>
+                          <button
+                            disabled={isProcessing}
+                            onClick={() => handleSelectCustomSound(item)}
+                            className="bg-emerald-700 hover:bg-emerald-600 border border-emerald-400 text-white font-bold px-2.5 py-0.5 text-[11px]"
+                          >
+                            + Add
+                          </button>
+                          {item.storedId && (
+                            <button
+                              onClick={() => handleDeleteSavedCustomSound(item.storedId!)}
+                              className="studio-btn p-1 text-rose-300 hover:text-rose-200"
+                              title="Remove from saved library"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {filteredCatalog.map((item) => (
                   <div
                     key={item.cno}
                     className="flex items-center justify-between studio-well px-2.5 py-1.5"
@@ -557,7 +824,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                     </div>
                   </div>
                 ))}
-                {filtered.length === 0 && (
+                {filteredCustom.length === 0 && filteredCatalog.length === 0 && (
                   <div className="text-center text-purple-300 py-6">
                     {catalog.length === 0 ? 'Loading SOUND.3TH & SNDS.3CN...' : 'No matching sounds.'}
                   </div>
