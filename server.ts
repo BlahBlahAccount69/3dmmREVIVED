@@ -20,8 +20,9 @@ import {
   type TrainingCorpus,
 } from './src/services/trainedCorpusFormatter.ts';
 import {
-  findOnlineAudioForMovie,
-  type OnlineAudioSearchRequest,
+  type DiscoveredOnlineAudioItem,
+  markUrlsRecentlyUsed,
+  surfWebForMovieAudio,
 } from './server/onlineAudioFinder.ts';
 
 dotenv.config();
@@ -180,7 +181,7 @@ async function generateWithFallback(
   prompt: string,
   catalogSummary: CatalogSummaryPayload,
   directorName?: string
-) {
+): Promise<{ moviePlan: Record<string, unknown>; onlineAudioAssets: DiscoveredOnlineAudioItem[] }> {
   const primaryKey = process.env.GEMINI_API_KEY?.trim() || null;
   const dotEnvKey = readDotEnvGeminiKey();
   const candidateKeys: string[] = [];
@@ -210,11 +211,53 @@ async function generateWithFallback(
     directorName,
   });
 
+  // Phase 1: Genuine Gemini Web Surfing for story-tailored MIDIs & non-voice SFX (BitMidi, VGMusic, MidiWorld, Wikimedia, Archive, Google Search)
+  let surfedAudioItems: DiscoveredOnlineAudioItem[] = [];
+  for (let keyIdx = 0; keyIdx < candidateKeys.length; keyIdx++) {
+    try {
+      const surfClient = createGeminiClient(candidateKeys[keyIdx]);
+      surfedAudioItems = await surfWebForMovieAudio({
+        prompt: trimmedPrompt,
+        client: surfClient,
+        modelChain: MODEL_FALLBACK_CHAIN,
+        timeoutMs: 24000,
+      });
+      if (surfedAudioItems.length > 0) break;
+    } catch (surfErr) {
+      console.warn(`Web-surfing phase failed on key #${keyIdx + 1}:`, surfErr);
+    }
+  }
+
+  const surfedSoundSummaries = surfedAudioItems.map((it) => ({
+    name: it.name,
+    category: it.category,
+    sourceLabel: it.isMidi
+      ? `Web Surfed MIDI (${it.sourceName})`
+      : `Web Surfed SFX (${it.sourceName})`,
+    ...(it.isMidi ? { isMidi: true } : {}),
+  }));
+
+  const effectiveCatalogSummary: CatalogSummaryPayload = {
+    ...catalogSummary,
+    sounds: [...surfedSoundSummaries, ...(catalogSummary.sounds || [])],
+  };
+
+  const surfedHint =
+    surfedAudioItems.length > 0
+      ? ` Freshly web-surfed audio ready for this movie (NO VOICES): MIDIs=[${surfedAudioItems
+          .filter((x) => x.isMidi)
+          .map((x) => x.name)
+          .join(', ') || 'none'}], SFX=[${surfedAudioItems
+          .filter((x) => !x.isMidi)
+          .map((x) => x.name)
+          .join(', ') || 'none'}]. Prefer placing these exact sound names into scenes[].audioCues!`
+      : '';
+
   const userMessage = JSON.stringify({
     storyIdea:
       trimmedPrompt.length > 0
         ? trimmedPrompt
-        : 'Create a hilarious, imaginative multi-scene (7-10+ scenes with intro & outro/credits) 3D Movie Maker adventure with varied scene lengths, scene transitions (cut/dissolve/fadeToBlack/fadeToWhite), clear setup, progression across different sets, custom character/prop names, multi-actor cast in varied costumes, animated & stretched/colored props, dynamic camera cuts, 3D word, 2D dialogue/credits, and real MIDIs, SFX, and existing voices from catalogSummary.sounds alongside selective new ttsVoices.',
+        : 'Create a hilarious, imaginative multi-scene (7-10+ scenes with intro & outro/credits) 3D Movie Maker adventure with varied scene lengths, scene transitions (cut/dissolve/fadeToBlack/fadeToWhite), clear setup, progression across different sets, custom character/prop names, multi-actor cast in varied costumes, animated & stretched/colored props, dynamic camera cuts, 3D word, 2D dialogue/credits, and web-surfed MIDIs/SFX plus authentic 3DMM sounds from catalogSummary.sounds alongside selective new ttsVoices.',
     ...(requestedSceneCount !== null
       ? { requestedSceneCount }
       : { targetSceneRange: '7-12', minimumScenes: 7, supportsIntroAndOutro: true }),
@@ -222,8 +265,9 @@ async function generateWithFallback(
     trainedCorpusCount: TRAINING_CORPUS?.movies.length ?? 0,
     topMatchedTrainedMovies: matchedMovieNames,
     trainingDirective:
-      'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.',
-    catalogSummary,
+      'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.' +
+      surfedHint,
+    catalogSummary: effectiveCatalogSummary,
   });
 
   let lastErr: unknown;
@@ -262,12 +306,12 @@ async function generateWithFallback(
             const extPrompt = JSON.stringify({
               storyIdea:
                 trimmedPrompt ||
-                'Continue this 3DMM movie adventure seamlessly with rich multi-scene progression, real MIDIs/SFX/sample voices from catalogSummary.sounds, and a climactic finale & outro/credits.',
+                'Continue this 3DMM movie adventure seamlessly with rich multi-scene progression, web-surfed MIDIs/SFX & 3DMM sounds from catalogSummary.sounds, and a climactic finale & outro/credits.',
               existingTitle: parsed.title,
               existingPlot: parsed.plot,
               existingSceneNames: parsed.scenes.map((s: { sceneName?: string }) => s.sceneName),
               instruction: `Continue this exact story seamlessly and generate AT LEAST ${missing} additional distinct scenes so total scenes reaches ${minimumDesiredScenes} or more (>6 scenes). Do NOT repeat existing scenes.`,
-              catalogSummary,
+              catalogSummary: effectiveCatalogSummary,
             });
             const extResp = await client.models.generateContent({
               model: entry.model,
@@ -299,7 +343,12 @@ async function generateWithFallback(
             break;
           }
         }
-        return parsed;
+
+        if (surfedAudioItems.length > 0) {
+          markUrlsRecentlyUsed(surfedAudioItems.map((it) => it.sourceUrl));
+        }
+
+        return { moviePlan: parsed, onlineAudioAssets: surfedAudioItems };
       } catch (err: unknown) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
@@ -564,38 +613,6 @@ async function startServer() {
     res.json(result);
   });
 
-  app.options(['/api/ai/find-online-audio', '/api/ai/find-online-audio/'], (_req, res) => {
-    res.setHeader('Allow', 'POST, OPTIONS');
-    res.sendStatus(204);
-  });
-
-  app.post(['/api/ai/find-online-audio', '/api/ai/find-online-audio/'], async (req, res) => {
-    const body = (req.body || {}) as Partial<OnlineAudioSearchRequest>;
-    const prompt = String(body.prompt || '').slice(0, 500);
-    const midiQueries = Array.isArray(body.midiQueries)
-      ? body.midiQueries.map((s) => String(s || '')).slice(0, 4)
-      : undefined;
-    const sfxQueries = Array.isArray(body.sfxQueries)
-      ? body.sfxQueries.map((s) => String(s || '')).slice(0, 6)
-      : undefined;
-    const maxMidis = typeof body.maxMidis === 'number' ? body.maxMidis : 4;
-    const maxSfx = typeof body.maxSfx === 'number' ? body.maxSfx : 5;
-
-    const apiKey = process.env.GEMINI_API_KEY?.trim() || readDotEnvGeminiKey();
-    const geminiClient = apiKey ? createGeminiClient(apiKey) : null;
-
-    try {
-      const items = await findOnlineAudioForMovie(
-        { prompt, midiQueries, sfxQueries, maxMidis, maxSfx },
-        geminiClient
-      );
-      res.json({ items });
-    } catch (err: unknown) {
-      console.warn('Online audio search failed:', err);
-      res.json({ items: [] });
-    }
-  });
-
   app.post(['/api/ai/generate-movie', '/api/ai/generate-movie/'], async (req, res) => {
     if (!process.env.GEMINI_API_KEY?.trim() && !readDotEnvGeminiKey()) {
       res.status(500).json({
@@ -630,12 +647,16 @@ async function startServer() {
     }
 
     try {
-      const moviePlan = await generateWithFallback(
+      const { moviePlan, onlineAudioAssets } = await generateWithFallback(
         prompt || '',
         catalogSummary,
         resolvedDirector || undefined
       );
-      res.json({ moviePlan, directorName: resolvedDirector || undefined });
+      res.json({
+        moviePlan,
+        onlineAudioAssets,
+        directorName: resolvedDirector || undefined,
+      });
     } catch (err: unknown) {
       console.error('Gemini movie generation error:', err);
       const message =

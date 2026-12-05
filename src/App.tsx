@@ -35,8 +35,6 @@ import {
   inferCueCategory,
   loadWatchedMovieFromStorage,
   saveWatchedMovieToStorage,
-  syncMovieCustomSoundsToStorage,
-  upsertCustomSoundInStorage,
 } from './services/watchedMovieStorage';
 import {
   LivePlayheadState,
@@ -158,20 +156,16 @@ export default function App() {
     playheadRef.current.scrollElapsedSec = 0;
   }
 
-  // Persist active movie & custom sounds across edits, imports, sounds, and page reloads
+  // Persist active movie across edits, imports, sounds, and page reloads (sounds stay scoped to active movie only)
   useEffect(() => {
     if (isFirstMovieRenderRef.current) {
       isFirstMovieRenderRef.current = false;
-      if (restoredWatchedMovie && restoredWatchedMovie.scenes.length > 0) {
-        syncMovieCustomSoundsToStorage(restoredWatchedMovie);
-      }
       return;
     }
     if (movie.scenes.length === 0) return;
     isWatchedMovieActiveRef.current = true;
     const timer = window.setTimeout(() => {
       saveWatchedMovieToStorage(movie);
-      syncMovieCustomSoundsToStorage(movie);
     }, 250);
     return () => window.clearTimeout(timer);
   }, [movie, restoredWatchedMovie]);
@@ -180,7 +174,6 @@ export default function App() {
     const flushWatched = () => {
       if ((isWatchedMovieActiveRef.current || isPlaying) && movieRef.current.scenes.length > 0) {
         saveWatchedMovieToStorage(movieRef.current);
-        syncMovieCustomSoundsToStorage(movieRef.current);
       }
     };
     window.addEventListener('pagehide', flushWatched);
@@ -1711,7 +1704,6 @@ export default function App() {
 
   const handleAddAudioCue = (cue: ImportedAudioCue) => {
     if (!currentScene) return;
-    upsertCustomSoundInStorage(cue);
     const nextCat = inferCueCategory(cue);
     const updated = [...movie.scenes];
     updated[currentSceneIndex] = {
@@ -1813,7 +1805,6 @@ export default function App() {
       void sound3DMM.playUiWav('FNEW.WAV');
       isWatchedMovieActiveRef.current = true;
       saveWatchedMovieToStorage(loaded);
-      syncMovieCustomSoundsToStorage(loaded);
       setMovie(loaded);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -1878,7 +1869,6 @@ export default function App() {
       void sound3DMM.playUiWav('FNEW.WAV');
       isWatchedMovieActiveRef.current = true;
       saveWatchedMovieToStorage(loaded);
-      syncMovieCustomSoundsToStorage(loaded);
       setMovie(loaded);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -1939,7 +1929,6 @@ export default function App() {
       setIsPlaying(false);
       isWatchedMovieActiveRef.current = true;
       saveWatchedMovieToStorage(generated);
-      syncMovieCustomSoundsToStorage(generated);
       setMovie(generated);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);

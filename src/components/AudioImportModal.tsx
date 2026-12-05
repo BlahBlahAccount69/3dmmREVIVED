@@ -7,7 +7,6 @@ import {
   loadCustomSoundsFromStorage,
   removeCustomSoundFromStorage,
   StoredCustomSound,
-  syncMovieCustomSoundsToStorage,
   upsertCustomSoundInStorage,
 } from '../services/watchedMovieStorage';
 import { Mic, Music, Play, RotateCcw, Square, Trash2, Upload, Volume2 } from 'lucide-react';
@@ -119,12 +118,10 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
       cleanupRecordingResources(true);
       return;
     }
-    const synced = syncMovieCustomSoundsToStorage(movie);
-    setSavedCustomSounds(synced.length > 0 ? synced : loadCustomSoundsFromStorage());
-    // Hide embedded sample .3MM stock voices from catalog list (custom sounds in active movie appear via sectionCustomSounds)
+    setSavedCustomSounds(loadCustomSoundsFromStorage());
     sound3DMM
       .loadSoundCatalog()
-      .then((items) => setCatalog(items.filter((s) => !s.sampleFile && !s.aiOnly)))
+      .then((items) => setCatalog(items))
       .catch(console.error);
     return () => {
       cleanupRecordingResources(true);
@@ -137,10 +134,11 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     const makeKey = (cat: 'sfx' | 'speech' | 'music', name: string, data: string) =>
       `${cat}::${name.trim().toLowerCase()}::${data.length}:${data.slice(0, 48)}`;
 
-    // 1. Custom sounds currently inside the active movie
+    // 1. Custom sounds currently inside the active movie (excluding AI-generated/web-surfed sounds)
     for (const sc of movie.scenes) {
       for (const cue of sc.audios) {
         if (!isCustomAudioCue(cue)) continue;
+        if (cue.id.startsWith('ai_')) continue;
         const payloadAudio = cue.audioData || cue.playlist?.find((p) => p.audioData)?.audioData || '';
         const payloadMidi = cue.midiData || cue.playlist?.find((p) => p.midiData)?.midiData;
         if (!payloadAudio && !payloadMidi) continue;
@@ -204,7 +202,6 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   const filteredCatalog = catalog.filter(
     (s) =>
       !s.sampleFile &&
-      !s.aiOnly &&
       ((tab === 'sfx' && s.category === 'sfx') ||
         (tab === 'speech' && s.category === 'speech') ||
         (tab === 'music' && s.category === 'music')) &&
@@ -259,7 +256,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
       loop: item.category === 'music',
       ...(item.waitForFinish ? { waitForFinish: true } : {}),
     };
-    setSavedCustomSounds(upsertCustomSoundInStorage(newCue));
+    if (item.storedId) {
+      setSavedCustomSounds(upsertCustomSoundInStorage(newCue));
+    }
     onAddAudioCue(newCue);
     void handlePreviewCustomSound(item);
     onClose();

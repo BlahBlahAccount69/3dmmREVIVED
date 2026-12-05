@@ -14,7 +14,6 @@ export interface CatalogSoundItem {
   onlineDataUrl?: string;
   onlineUrl?: string;
   sourceLabel?: string;
-  aiOnly?: boolean;
 }
 
 export interface Sapi4VoicePreset {
@@ -136,51 +135,6 @@ export async function synthesizeSapi4Tts(params: {
     speed,
   };
 }
-
-export const SAMPLE_CUSTOM_AUDIO_ITEMS: CatalogSoundItem[] = [
-  // Custom Voices & SFX embedded inside sample .3MM movies (used by AI Director only, hidden from manual picker)
-  { cno: 900101, msndCno: 1, name: 'it worked!', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900102, msndCno: 3, name: 'Follow me!', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900103, msndCno: 4, name: 'Council of Drs', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900104, msndCno: 5, name: 'Hold On,...', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900105, msndCno: 7, name: 'What?', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900106, msndCno: 9, name: "No! You won't", category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900107, msndCno: 10, name: 'Oh but I will!', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900108, msndCno: 11, name: 'Good.', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900109, msndCno: 12, name: 'Stop! Not so fast', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900110, msndCno: 13, name: 'Get Him!', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900111, msndCno: 14, name: 'Nooo!', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900112, msndCno: 16, name: 'well, hello', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900113, msndCno: 18, name: 'new creation', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900114, msndCno: 19, name: 'next time', category: 'speech', isMidi: false, sampleFile: 'HOSPITAL.3MM', sourceLabel: 'HOSPITAL.3MM' },
-  { cno: 900201, msndCno: 1, name: 'What a day...', category: 'speech', isMidi: false, sampleFile: 'SPACE.3MM', sourceLabel: 'SPACE.3MM' },
-  { cno: 900202, msndCno: 2, name: 'I have', category: 'speech', isMidi: false, sampleFile: 'SPACE.3MM', sourceLabel: 'SPACE.3MM' },
-  { cno: 900301, msndCno: 0, name: 'Is anybody...', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900302, msndCno: 1, name: 'Ahhh! (Custom)', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900303, msndCno: 2, name: 'Whoh this place...', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900304, msndCno: 3, name: 'Now what did...', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900305, msndCno: 4, name: "Let's See...", category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900306, msndCno: 5, name: "That's not it...", category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900307, msndCno: 6, name: 'you gotta', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900308, msndCno: 7, name: 'Nope...', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900309, msndCno: 8, name: 'Hmmm', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900310, msndCno: 9, name: 'Hey, there...', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900311, msndCno: 10, name: 'Cool. Got it.', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900312, msndCno: 11, name: "Whoa. I'm out...", category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900315, msndCno: 14, name: 'Ahhh! (Echo)', category: 'sfx', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900313, msndCno: 15, name: "ok there's", category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900314, msndCno: 16, name: 'down the hall', category: 'speech', isMidi: false, sampleFile: 'THEBOOK.3MM', sourceLabel: 'THEBOOK.3MM' },
-  { cno: 900401, msndCno: 0, name: 'Hey watch it!', category: 'speech', isMidi: false, sampleFile: 'THETHIEF.3MM', sourceLabel: 'THETHIEF.3MM' },
-  { cno: 900402, msndCno: 2, name: "You're coming", category: 'speech', isMidi: false, sampleFile: 'THETHIEF.3MM', sourceLabel: 'THETHIEF.3MM' },
-  { cno: 900501, msndCno: 0, name: 'static.wav', category: 'sfx', isMidi: false, sampleFile: 'VENUS31.3MM', sourceLabel: 'VENUS31.3MM' },
-  { cno: 900502, msndCno: 2, name: 'look3.wav', category: 'sfx', isMidi: false, sampleFile: 'VENUS31.3MM', sourceLabel: 'VENUS31.3MM' },
-  { cno: 900503, msndCno: 4, name: 'mega.wav', category: 'sfx', isMidi: false, sampleFile: 'VENUS31.3MM', sourceLabel: 'VENUS31.3MM' },
-  { cno: 900504, msndCno: 5, name: 'ebase.WAV', category: 'sfx', isMidi: false, sampleFile: 'VENUS31.3MM', sourceLabel: 'VENUS31.3MM' },
-  { cno: 900601, msndCno: 0, name: "Where's my doggy", category: 'speech', isMidi: false, sampleFile: 'WHERE.3MM', sourceLabel: 'WHERE.3MM' },
-  { cno: 900602, msndCno: 1, name: 'Rover', category: 'speech', isMidi: false, sampleFile: 'WHERE.3MM', sourceLabel: 'WHERE.3MM' },
-  { cno: 900604, msndCno: 3, name: 'Rover (Short)', category: 'sfx', isMidi: false, sampleFile: 'WHERE.3MM', sourceLabel: 'WHERE.3MM' },
-  { cno: 900603, msndCno: 4, name: 'Yipee (Custom)', category: 'speech', isMidi: false, sampleFile: 'WHERE.3MM', sourceLabel: 'WHERE.3MM' },
-];
 
 const MS_ADPCM_ADAPTATION = [
   230, 230, 230, 230, 307, 409, 512, 614,
@@ -673,7 +627,7 @@ class Sound3DMMManager {
         readList('SMTH', 'music'),
       ]);
 
-      return [...items, ...SAMPLE_CUSTOM_AUDIO_ITEMS];
+      return items;
     })().catch((err) => {
       this.catalogPromise = null;
       throw err;

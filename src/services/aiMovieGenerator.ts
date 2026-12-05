@@ -876,75 +876,9 @@ function rectForPlacement(placement?: string, isScrolling?: boolean) {
   return { left: 32, top: 224, right: 512, bottom: 294 };
 }
 
-const SAMPLE_MOVIE_AUDIO_SOURCES: Record<string, string> = {
-  'ghoul evil theme': 'BONGO.3MM / HOSPITAL.3MM',
-  'deep chasm 1': 'BOOOOOO.3MM',
-  'deep chasm 2': 'BOOOOOO.3MM / SPROG.3MM',
-  'boooooo!!': 'BOOOOOO.3MM (Sample Voice)',
-  'bistro evil theme': 'CITYTOUR.3MM / SPROG.3MM',
-  'howdy good theme': 'DIALOGUE.3MM',
-  'search evil part2': 'GRAVEYRD.3MM',
-  'search evil part3': 'GRAVEYRD.3MM',
-  'ending evil 9': 'GRAVEYRD.3MM',
-  'specter evil theme': 'HAUNTED.3MM / THEBOOK.3MM',
-  'wraith evil theme': 'HAUNTED.3MM / HOSPITAL.3MM',
-  'mystery evil theme': 'JOG.3MM / THETHIEF.3MM',
-  'mystery evil part2': 'HOSPITAL.3MM',
-  'spirit evil theme': 'HOSPITAL.3MM',
-  "hero's coming": 'HOSPITAL.3MM / VENUS31.3MM',
-  'safari evil theme': 'JUNGLE.3MM / SPACE.3MM',
-  'sleuth evil theme': 'MESSAGE.3MM',
-  'villain wins': 'MESSAGE.3MM / THETHIEF.3MM',
-  'imaginopolis theme': 'MESSAGE.3MM',
-  'jungle chase': 'MESSAGE.3MM / TERROR.3MM',
-  'tense1': 'MUMMY.3MM',
-  'tense2': 'MUMMY.3MM',
-  'hurry 1': 'MUMMY.3MM',
-  'hurry 2': 'VENUS31.3MM',
-  'quest good theme': 'SPACE.3MM / TERROR.3MM',
-  'dream good theme': 'SPROG.3MM',
-  'search evil theme': 'SPROG.3MM',
-  'search good theme': 'VENUS31.3MM',
-  'victory moment 1': 'VENUS31.3MM',
-  'victory moment 2': 'SPROG.3MM',
-  'short happy end': 'SPROG.3MM',
-  'happy ending': 'THETHIEF.3MM / WHERE.3MM',
-  'geist evil theme': 'TERROR.3MM',
-  'sudden fright': 'TERROR.3MM / THEBOOK.3MM',
-  'run away 1': 'TERROR.3MM / VENUS31.3MM',
-  'stress chase': 'TERROR.3MM / THETHIEF.3MM',
-  'sudden scare': 'TERROR.3MM',
-  'funny moment 1': 'TERROR.3MM',
-  'clue hunt 1': 'THEBOOK.3MM',
-  'sneaking 2': 'THEBOOK.3MM',
-  'attack': 'THEBOOK.3MM / THETHIEF.3MM',
-  'triumph': 'THETHIEF.3MM',
-  'battle ending': 'VENUS31.3MM',
-  'heroic ending': 'VENUS31.3MM',
-  'prepare & attack': 'VENUS31.3MM',
-  'sudden tension': 'VENUS31.3MM',
-  'explosion big': 'VENUS31.3MM',
-  'rocket launch': 'VENUS31.3MM',
-  'explode mortar': 'VENUS31.3MM',
-  'owl hoot': 'GRAVEYRD.3MM / HAUNTED.3MM',
-  'wolf howl': 'HAUNTED.3MM',
-  'laugh maniac': 'HAUNTED.3MM / MESSAGE.3MM',
-  'laugh insane': 'HAUNTED.3MM',
-  'monster cry': 'HAUNTED.3MM / THEBOOK.3MM',
-  'thunder crash': 'JOG.3MM',
-  'thunder long': 'TERROR.3MM',
-  'siren end': 'HOSPITAL.3MM',
-  'door big open': 'HOSPITAL.3MM / THEBOOK.3MM',
-  'crash blocks big': 'HOSPITAL.3MM',
-  'punch echo': 'SPACE.3MM',
-  'creak extralong': 'MUMMY.3MM',
-};
-
 function getSoundSourceLabel(item: CatalogSoundItem): string | undefined {
   if (item.sourceLabel) return item.sourceLabel;
-  const known = SAMPLE_MOVIE_AUDIO_SOURCES[item.name.trim().toLowerCase()];
-  if (known) return known;
-  if (item.category === 'speech') return '3DMM Sample Voice (SVTH)';
+  if (item.category === 'speech') return '3DMM Stock Voice (SVTH)';
   return undefined;
 }
 
@@ -966,7 +900,7 @@ function findMatchingExistingVoice(
   if (normInput.length < 3) return null;
 
   const voicePool = soundCatalog.filter(
-    (s) => s.category === 'speech' || (Boolean(s.sampleFile) && !s.isMidi && s.category !== 'music')
+    (s) => s.category === 'speech' && !s.isMidi
   );
 
   let best: CatalogSoundItem | null = null;
@@ -991,7 +925,6 @@ function findMatchingExistingVoice(
       score = 60 + normInput.length;
     }
 
-    if (item.sampleFile) score += 2;
     if (score > bestScore) {
       bestScore = score;
       best = item;
@@ -1007,75 +940,39 @@ function pickCuratedSounds(prompt: string, soundCatalog: CatalogSoundItem[]): Ca
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 3);
 
+  // Prompt-dependent seed so different stories don't always rank un-matched stock catalog items identically
+  let promptSeed = 2166136261;
+  for (let i = 0; i < (prompt || '').length; i++) {
+    promptSeed = Math.imul(promptSeed ^ prompt.charCodeAt(i), 16777619);
+  }
+
   const pickCategory = (category: 'music' | 'sfx' | 'speech', pattern: RegExp, limit: number) => {
     const pool = soundCatalog.filter((s) => s.category === category);
-    const customFirst = pool
-      .filter((item) => Boolean(item.sampleFile || item.midiFileUrl || SAMPLE_MOVIE_AUDIO_SOURCES[item.name.trim().toLowerCase()]))
-      .map((item) => {
-        const hay = `${item.name} ${getSoundSourceLabel(item) || ''}`.toLowerCase();
-        let score = item.sampleFile || item.midiFileUrl ? 8 : 5;
-        if (pattern.test(item.name)) score += 3;
-        for (const tok of promptTokens) {
-          if (hay.includes(tok)) score += 6;
-        }
-        return { item, score };
-      })
-      .sort((a, b) => b.score - a.score);
 
     const scored = pool
       .map((item) => {
         const hay = `${item.name} ${getSoundSourceLabel(item) || ''}`.toLowerCase();
         let score = 0;
-        if (item.midiFileUrl || item.sampleFile) score += 7;
-        if (SAMPLE_MOVIE_AUDIO_SOURCES[item.name.trim().toLowerCase()]) score += 4;
-        if (pattern.test(item.name)) score += 3;
+        if (pattern.test(item.name)) score += 2;
         for (const tok of promptTokens) {
           if (hay.includes(tok)) score += 6;
         }
-        const hash = ((item.cno * 2654435761) >>> 0) % 100;
+        const hash = ((Math.imul(item.cno, 2654435761) ^ promptSeed) >>> 0) % 1000;
         return { item, score, hash };
       })
       .sort((a, b) => b.score - a.score || a.hash - b.hash);
 
-    const merged: CatalogSoundItem[] = [];
-    const seen = new Set<number>();
-
-    // For speech, include ALL 29 SVTH sample voices + ALL custom .3MM voices so AI never needs TTS for existing lines!
     if (category === 'speech') {
-      for (const { item } of customFirst) {
-        if (!seen.has(item.cno)) {
-          seen.add(item.cno);
-          merged.push(item);
-        }
-      }
-      for (const { item } of scored) {
-        if (!seen.has(item.cno)) {
-          seen.add(item.cno);
-          merged.push(item);
-        }
-      }
-      return merged;
+      return scored.map((s) => s.item);
     }
 
-    const customQuota = category === 'sfx' ? 28 : 34;
-    for (const { item } of customFirst.slice(0, customQuota)) {
-      if (seen.has(item.cno)) continue;
-      seen.add(item.cno);
-      merged.push(item);
-    }
-    for (const { item } of scored) {
-      if (seen.has(item.cno)) continue;
-      seen.add(item.cno);
-      merged.push(item);
-      if (merged.length >= limit) break;
-    }
-    return merged;
+    return scored.slice(0, limit).map((s) => s.item);
   };
 
   return [
-    ...pickCategory('music', SIGNATURE_SOUND_PATTERNS[0], 55),
-    ...pickCategory('sfx', SIGNATURE_SOUND_PATTERNS[1], 50),
-    ...pickCategory('speech', SIGNATURE_SOUND_PATTERNS[2], 80),
+    ...pickCategory('music', SIGNATURE_SOUND_PATTERNS[0], 45),
+    ...pickCategory('sfx', SIGNATURE_SOUND_PATTERNS[1], 45),
+    ...pickCategory('speech', SIGNATURE_SOUND_PATTERNS[2], 60),
   ];
 }
 
@@ -1888,11 +1785,22 @@ async function requestDirectGeminiFallback(
   throw lastErr instanceof Error ? lastErr : new Error('Gemini static fallback failed to generate a movie.');
 }
 
+interface OnlineAudioApiItem {
+  id: string;
+  name: string;
+  category: 'music' | 'sfx';
+  isMidi: boolean;
+  mimeType: string;
+  dataUrl: string;
+  sourceUrl: string;
+  sourceName: string;
+}
+
 async function requestAiMoviePlan(
   prompt: string,
   catalogSummary: CatalogSummaryPayload,
   directorName?: string
-): Promise<AiMoviePlan> {
+): Promise<{ moviePlan: AiMoviePlan; onlineAudioAssets: OnlineAudioApiItem[] }> {
   const trimmedDirector = directorName?.trim();
   let serverStatus = 0;
   let serverErrorMessage = '';
@@ -1914,12 +1822,16 @@ async function requestAiMoviePlan(
     const payload = isJson
       ? ((await res.json().catch(() => ({}))) as {
           moviePlan?: AiMoviePlan;
+          onlineAudioAssets?: OnlineAudioApiItem[];
           error?: string;
         })
       : {};
 
     if (res.ok && payload.moviePlan) {
-      return payload.moviePlan;
+      return {
+        moviePlan: payload.moviePlan,
+        onlineAudioAssets: Array.isArray(payload.onlineAudioAssets) ? payload.onlineAudioAssets : [],
+      };
     }
 
     const isStaticEndpointMissing =
@@ -1944,7 +1856,8 @@ async function requestAiMoviePlan(
   }
 
   // Fallback for static-only hosting (e.g., GitHub Pages returning HTTP 405 / 404 with no Express server)
-  return requestDirectGeminiFallback(prompt, catalogSummary, trimmedDirector);
+  const fallbackPlan = await requestDirectGeminiFallback(prompt, catalogSummary, trimmedDirector);
+  return { moviePlan: fallbackPlan, onlineAudioAssets: [] };
 }
 
 function normalize2dTextPreserveLines(raw: string): string {
@@ -2690,74 +2603,29 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
   throw lastErr instanceof Error ? lastErr : new Error('Failed to generate plot.');
 }
 
-interface OnlineAudioApiItem {
-  id: string;
-  name: string;
-  category: 'music' | 'sfx';
-  isMidi: boolean;
-  mimeType: string;
-  dataUrl: string;
-  sourceUrl: string;
-  sourceName: string;
-}
-
 const VOICE_LIKE_CUE_NAME_RE =
-  /\b(voice|voices|vocal|speech|spoken|talk|talking|dialogue|dialog|narrat\w*|say|says|whisper|monologue)\b/i;
+  /\b(voice|voices|vocal|speech|spoken|talk|talking|dialogue|dialog|narrat\w*|say|says|whisper|monologue|singing|singer|karaoke|lyric)\b/i;
 
-async function fetchOnlineAudioCandidates(params: {
-  prompt: string;
-  midiQueries?: string[];
-  sfxQueries?: string[];
-  maxMidis?: number;
-  maxSfx?: number;
-  cnoOffset?: number;
-}): Promise<CatalogSoundItem[]> {
-  if (typeof fetch !== 'function') return [];
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9500);
-  try {
-    const res = await fetch('/api/ai/find-online-audio', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt: params.prompt,
-        ...(params.midiQueries?.length ? { midiQueries: params.midiQueries } : {}),
-        ...(params.sfxQueries?.length ? { sfxQueries: params.sfxQueries } : {}),
-        maxMidis: params.maxMidis ?? 4,
-        maxSfx: params.maxSfx ?? 5,
-      }),
-      signal: controller.signal,
+function onlineAssetsToCatalogItems(items: OnlineAudioApiItem[], cnoBase = 990000): CatalogSoundItem[] {
+  const out: CatalogSoundItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || !it.dataUrl || !it.name) continue;
+    // Strictly exclude any voice/speech items—only music (MIDI) & non-voice SFX
+    if (it.category !== 'music' && it.category !== 'sfx') continue;
+    if (VOICE_LIKE_CUE_NAME_RE.test(it.name)) continue;
+    out.push({
+      cno: cnoBase + i,
+      msndCno: -1,
+      name: it.name,
+      category: it.category,
+      isMidi: Boolean(it.isMidi && it.category === 'music'),
+      onlineDataUrl: it.dataUrl,
+      onlineUrl: it.sourceUrl,
+      sourceLabel: it.isMidi ? `Web Surfed MIDI (${it.sourceName})` : `Web Surfed SFX (${it.sourceName})`,
     });
-    if (!res.ok) return [];
-    const ct = res.headers.get('content-type') || '';
-    if (!/application\/json/i.test(ct)) return [];
-    const payload = (await res.json().catch(() => ({}))) as { items?: OnlineAudioApiItem[] };
-    const items = Array.isArray(payload.items) ? payload.items : [];
-    const cnoBase = params.cnoOffset ?? 990000;
-    const out: CatalogSoundItem[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (!it || !it.dataUrl || !it.name) continue;
-      // Strictly exclude any voice/speech items—only music (MIDI) & non-voice SFX
-      if (it.category !== 'music' && it.category !== 'sfx') continue;
-      if (VOICE_LIKE_CUE_NAME_RE.test(it.name)) continue;
-      out.push({
-        cno: cnoBase + i,
-        msndCno: -1,
-        name: it.name,
-        category: it.category,
-        isMidi: Boolean(it.isMidi && it.category === 'music'),
-        onlineDataUrl: it.dataUrl,
-        onlineUrl: it.sourceUrl,
-        sourceLabel: it.isMidi ? 'Online MIDI' : 'Online SFX',
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
   }
+  return out;
 }
 
 export async function generateAiMovie(options: {
@@ -2771,23 +2639,8 @@ export async function generateAiMovie(options: {
     throw new Error('3D Movie Maker catalog is still loading. Please wait a moment and try again.');
   }
 
-  const onlineSoundItems = await fetchOnlineAudioCandidates({
-    prompt,
-    maxMidis: 4,
-    maxSfx: 5,
-    cnoOffset: 990000,
-  });
-
-  const basePickedSounds = pickCuratedSounds(prompt, soundCatalog);
-  const pickedSounds: CatalogSoundItem[] = [];
-  const seenPickedNames = new Set<string>();
-  for (const s of [...onlineSoundItems, ...basePickedSounds]) {
-    const k = `${s.category}:${s.name.trim().toLowerCase()}`;
-    if (seenPickedNames.has(k)) continue;
-    seenPickedNames.add(k);
-    pickedSounds.push(s);
-  }
-  const effectiveSoundCatalog: CatalogSoundItem[] = [...onlineSoundItems, ...soundCatalog];
+  // Send only authentic built-in SOUND.3TH sounds from client; server's Gemini web-surfing adds fresh online MIDIs & SFX for this movie
+  const pickedSounds = pickCuratedSounds(prompt, soundCatalog);
 
   const specialPropActions: Record<string, string[]> = {};
   for (const p of catalog.props) {
@@ -2819,19 +2672,29 @@ export async function generateAiMovie(options: {
     }),
   };
 
-  const plan = await requestAiMoviePlan(prompt, catalogSummary, directorName);
+  const { moviePlan: plan, onlineAudioAssets } = await requestAiMoviePlan(
+    prompt,
+    catalogSummary,
+    directorName
+  );
+  const onlineSoundItems = onlineAssetsToCatalogItems(onlineAudioAssets, 990000);
+  const effectiveSoundCatalog: CatalogSoundItem[] = [...onlineSoundItems, ...soundCatalog];
+  for (const s of onlineSoundItems) {
+    pickedSounds.unshift(s);
+  }
+
   const rawScenes = plan.scenes || [];
   upgradeLazyCubeProps(rawScenes, catalog.props);
   diversifyAiMovieBlocking(rawScenes, prompt);
   refineTrained3dmmChoreography(rawScenes, prompt, catalog.scenes, effectiveSoundCatalog);
 
-  // Intercept any ttsVoices lines that already exist in SOUND.3TH SVTH or .3MM sample movies so real recorded voices play instead of TTS!
+  // Intercept any ttsVoices lines that already match authentic built-in SOUND.3TH SVTH speech clips
   for (const sp of rawScenes) {
     if (!Array.isArray(sp.ttsVoices) || sp.ttsVoices.length === 0) continue;
     const keptTts: NonNullable<typeof sp.ttsVoices> = [];
     const audioList = (sp.audioCues = sp.audioCues || []);
     for (const vp of sp.ttsVoices) {
-      const existingMatch = findMatchingExistingVoice(vp.text || '', effectiveSoundCatalog);
+      const existingMatch = findMatchingExistingVoice(vp.text || '', soundCatalog);
       if (existingMatch) {
         const f = Math.round(clamp(vp.frame ?? 0, 0, Math.max(12, sp.durationFrames || 54)));
         if (!audioList.some((ac) => ac.frame === f && ac.soundName.toLowerCase() === existingMatch.name.toLowerCase())) {
@@ -2844,88 +2707,12 @@ export async function generateAiMovie(options: {
     sp.ttsVoices = keptTts;
   }
 
-  // If Gemini referenced extra unmatched non-voice SFX or MIDI names, try fulfilling them online
-  const unmatchedCueMap = new Map<string, { name: string; likelyMidi: boolean }>();
-  for (const sp of rawScenes) {
-    for (const ac of sp.audioCues || []) {
-      const raw = (ac.soundName || '').trim();
-      const low = raw.toLowerCase();
-      if (!low || VOICE_LIKE_CUE_NAME_RE.test(low)) continue;
-      const alreadyKnown =
-        pickedSounds.some((s) => s.name.toLowerCase() === low) ||
-        effectiveSoundCatalog.some(
-          (s) =>
-            s.name.toLowerCase() === low ||
-            s.name.toLowerCase().includes(low) ||
-            low.includes(s.name.toLowerCase())
-        );
-      if (!alreadyKnown && !unmatchedCueMap.has(low)) {
-        unmatchedCueMap.set(low, {
-          name: raw,
-          likelyMidi: Boolean(ac.loop) || /\b(midi|music|theme|song|score|bgm|tune)\b/i.test(low),
-        });
-      }
-    }
-  }
-  const extraRequestedOnlineMap = new Map<string, CatalogSoundItem>();
-  if (unmatchedCueMap.size > 0) {
-    const extraMidiQ = Array.from(unmatchedCueMap.values())
-      .filter((x) => x.likelyMidi)
-      .map((x) => x.name.replace(/\b(midi|music|theme|online)\b/gi, '').trim() || x.name)
-      .slice(0, 2);
-    const extraSfxQ = Array.from(unmatchedCueMap.values())
-      .filter((x) => !x.likelyMidi)
-      .map((x) => x.name.replace(/\b(sfx|sound|effect|online)\b/gi, '').trim() || x.name)
-      .slice(0, 3);
-    if (extraMidiQ.length > 0 || extraSfxQ.length > 0) {
-      const extraFetched = await fetchOnlineAudioCandidates({
-        prompt,
-        midiQueries: extraMidiQ,
-        sfxQueries: extraSfxQ,
-        maxMidis: extraMidiQ.length > 0 ? 2 : 1,
-        maxSfx: extraSfxQ.length > 0 ? 3 : 1,
-        cnoOffset: 995000,
-      });
-      for (const item of extraFetched) {
-        onlineSoundItems.push(item);
-        effectiveSoundCatalog.unshift(item);
-        pickedSounds.unshift(item);
-        const targetList = Array.from(unmatchedCueMap.values()).filter(
-          (u) => u.likelyMidi === item.isMidi
-        );
-        for (const u of targetList) {
-          if (!extraRequestedOnlineMap.has(u.name.toLowerCase())) {
-            extraRequestedOnlineMap.set(u.name.toLowerCase(), item);
-          }
-        }
-      }
-    }
-  }
-
-  // Ensure generated movies actively incorporate discovered online MIDIs & SFX alongside .3MM/stock MIDIs & SFX
+  // Ensure every scene has music (preferring freshly web-surfed MIDIs first, then SOUND.3TH MIDIs) without repeating consecutively
   const onlineMidiPool = onlineSoundItems.filter((s) => s.category === 'music');
   const onlineSfxPool = onlineSoundItems.filter((s) => s.category === 'sfx');
-  const midiPool = [
-    ...onlineMidiPool,
-    ...pickedSounds.filter(
-      (s) =>
-        s.category === 'music' &&
-        !s.onlineDataUrl &&
-        Boolean(SAMPLE_MOVIE_AUDIO_SOURCES[s.name.trim().toLowerCase()] || s.midiFileUrl)
-    ),
-  ];
-  const fallbackMidiPool = midiPool.length > 0 ? midiPool : pickedSounds.filter((s) => s.category === 'music');
-  const sfxCustomPool = [
-    ...onlineSfxPool,
-    ...pickedSounds.filter(
-      (s) =>
-        s.category === 'sfx' &&
-        !s.onlineDataUrl &&
-        Boolean(s.sampleFile || SAMPLE_MOVIE_AUDIO_SOURCES[s.name.trim().toLowerCase()])
-    ),
-  ];
+  const stockMidiPool = pickedSounds.filter((s) => s.category === 'music' && !s.onlineDataUrl);
+  const midiPool = [...onlineMidiPool, ...stockMidiPool];
 
-  let customMovieSfxUsed = 0;
   let onlineMidiUsed = 0;
   let onlineSfxUsed = 0;
   let lastSceneMidiName = '';
@@ -2934,31 +2721,19 @@ export async function generateAiMovie(options: {
     const audioList = (sp.audioCues = sp.audioCues || []);
     const midiCues = audioList.filter((ac) => {
       const low = (ac.soundName || '').trim().toLowerCase();
-      return (
-        effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low) ||
-        Boolean(extraRequestedOnlineMap.get(low)?.isMidi)
-      );
+      return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
     });
     for (const ac of audioList) {
       const low = (ac.soundName || '').trim().toLowerCase();
-      const hit =
-        extraRequestedOnlineMap.get(low) ||
-        effectiveSoundCatalog.find((s) => s.name.toLowerCase() === low);
-      if (hit) {
-        if (hit.onlineDataUrl && hit.category === 'music') onlineMidiUsed++;
-        if (hit.onlineDataUrl && hit.category === 'sfx') onlineSfxUsed++;
-        if (hit.category !== 'music' && (hit.sampleFile || SAMPLE_MOVIE_AUDIO_SOURCES[low] || hit.onlineDataUrl)) {
-          customMovieSfxUsed++;
-        }
+      const hit = effectiveSoundCatalog.find((s) => s.name.toLowerCase() === low);
+      if (hit?.onlineDataUrl) {
+        if (hit.category === 'music') onlineMidiUsed++;
+        else if (hit.category === 'sfx') onlineSfxUsed++;
       }
     }
 
-    if (midiCues.length === 0 && fallbackMidiPool.length > 0) {
-      const chosenMidi =
-        sIdx === rawScenes.length - 1
-          ? fallbackMidiPool.find((m) => /happy end|triumph|heroic|victory/i.test(m.name)) ||
-            fallbackMidiPool[(sIdx * 3) % fallbackMidiPool.length]
-          : fallbackMidiPool[(sIdx * 3) % fallbackMidiPool.length];
+    if (midiCues.length === 0 && midiPool.length > 0) {
+      const chosenMidi = midiPool[sIdx % midiPool.length];
       if (chosenMidi) {
         audioList.push({ frame: 0, soundName: chosenMidi.name, loop: true });
         lastSceneMidiName = chosenMidi.name.toLowerCase();
@@ -2966,9 +2741,9 @@ export async function generateAiMovie(options: {
       }
     } else if (midiCues.length > 0) {
       const firstMidi = midiCues[0].soundName.trim().toLowerCase();
-      if (firstMidi === lastSceneMidiName && fallbackMidiPool.length > 1 && sIdx > 0) {
+      if (firstMidi === lastSceneMidiName && midiPool.length > 1 && sIdx > 0) {
         const alt =
-          fallbackMidiPool.find((m) => m.name.toLowerCase() !== firstMidi) || fallbackMidiPool[0];
+          midiPool.find((m) => m.name.toLowerCase() !== firstMidi) || midiPool[0];
         if (alt) {
           midiCues[0].soundName = alt.name;
           lastSceneMidiName = alt.name.toLowerCase();
@@ -2980,52 +2755,33 @@ export async function generateAiMovie(options: {
     }
   }
 
-  // If online MIDIs were found but Gemini only picked local MIDIs, upgrade 1-2 feature scene MIDIs seamlessly
+  // Spread freshly web-surfed MIDIs/SFX across scenes if Gemini left any surfed tracks unused
   if (onlineMidiUsed === 0 && onlineMidiPool.length > 0 && rawScenes.length > 0) {
-    const candidateIndices = rawScenes.length > 2 ? [1, Math.min(rawScenes.length - 1, 3)] : [0];
-    candidateIndices.forEach((scIdx, k) => {
-      const sp = rawScenes[scIdx];
+    for (let i = 0; i < Math.min(rawScenes.length, onlineMidiPool.length); i++) {
+      const sp = rawScenes[i];
       const audioList = (sp.audioCues = sp.audioCues || []);
       const existingMidiIdx = audioList.findIndex((ac) => {
         const low = (ac.soundName || '').trim().toLowerCase();
         return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
       });
-      const onlineMidi = onlineMidiPool[k % onlineMidiPool.length];
-      if (onlineMidi) {
-        if (existingMidiIdx >= 0) {
-          audioList[existingMidiIdx].soundName = onlineMidi.name;
-        } else {
-          audioList.push({ frame: 0, soundName: onlineMidi.name, loop: true });
-        }
+      const onlineMidi = onlineMidiPool[i];
+      if (existingMidiIdx >= 0) {
+        audioList[existingMidiIdx].soundName = onlineMidi.name;
+      } else {
+        audioList.push({ frame: 0, soundName: onlineMidi.name, loop: true });
       }
-    });
+    }
   }
 
-  // Place discovered online SFX (or custom .3MM SFX) onto action scenes when missing
   if (onlineSfxUsed === 0 && onlineSfxPool.length > 0 && rawScenes.length > 0) {
-    const targetScenes =
-      rawScenes.length > 2 ? rawScenes.slice(1, rawScenes.length) : rawScenes;
-    targetScenes.slice(0, Math.min(3, onlineSfxPool.length)).forEach((sp, idx) => {
+    const startIdx = rawScenes.length > 2 ? 1 : 0;
+    for (let i = 0; i < Math.min(onlineSfxPool.length, rawScenes.length - startIdx); i++) {
+      const sp = rawScenes[startIdx + i];
       const audioList = (sp.audioCues = sp.audioCues || []);
       const dur = Math.max(18, sp.durationFrames || 48);
       const beatFrame = Math.min(dur - 2, Math.max(4, Math.round(dur * 0.4)));
-      const sfx = onlineSfxPool[idx % onlineSfxPool.length];
-      if (sfx) {
-        audioList.push({ frame: beatFrame, soundName: sfx.name, loop: false });
-        customMovieSfxUsed++;
-      }
-    });
-  } else if (customMovieSfxUsed === 0 && sfxCustomPool.length > 0) {
-    const targetScenes = rawScenes.slice(1, Math.max(2, rawScenes.length - 1));
-    targetScenes.slice(0, 3).forEach((sp, idx) => {
-      const audioList = (sp.audioCues = sp.audioCues || []);
-      const dur = Math.max(18, sp.durationFrames || 48);
-      const beatFrame = Math.min(dur - 2, Math.max(4, Math.round(dur * 0.45)));
-      const sfx = sfxCustomPool[(idx * 2) % sfxCustomPool.length];
-      if (sfx) {
-        audioList.push({ frame: beatFrame, soundName: sfx.name, loop: false });
-      }
-    });
+      audioList.push({ frame: beatFrame, soundName: onlineSfxPool[i].name, loop: false });
+    }
   }
 
   // Parallel pre-hydration of TDT swatches, unique TMPLS.3CN templates, and all matched sounds (Online, SNDS, .3MM custom)
@@ -3050,7 +2806,6 @@ export async function generateAiMovie(options: {
       const cleanName = (ac.soundName || '').trim().toLowerCase();
       if (!cleanName || matchedSoundsByName.has(cleanName)) continue;
       const match =
-        extraRequestedOnlineMap.get(cleanName) ||
         pickedSounds.find((s) => s.name.toLowerCase() === cleanName) ||
         effectiveSoundCatalog.find((s) => s.name.toLowerCase() === cleanName) ||
         effectiveSoundCatalog.find(

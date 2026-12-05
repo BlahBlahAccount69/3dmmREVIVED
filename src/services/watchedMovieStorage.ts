@@ -1,7 +1,8 @@
 import { ImportedAudioCue, Movie, Scene } from '../types/movie';
 
 export const WATCHED_MOVIE_STORAGE_KEY = '3dmm_watched_movie_v1';
-export const CUSTOM_SOUNDS_STORAGE_KEY = '3dmm_custom_sounds_v1';
+export const CUSTOM_SOUNDS_STORAGE_KEY = '3dmm_user_imported_sounds_v1';
+const LEGACY_LEAKED_SOUNDS_KEY = '3dmm_custom_sounds_v1';
 
 interface StoredWatchedMoviePayload {
   version: 1;
@@ -194,6 +195,11 @@ function isValidStoredCustomSound(item: unknown): item is StoredCustomSound {
 export function loadCustomSoundsFromStorage(): StoredCustomSound[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
+    try {
+      window.localStorage.removeItem(LEGACY_LEAKED_SOUNDS_KEY);
+    } catch {
+      // ignore
+    }
     const raw = window.localStorage.getItem(CUSTOM_SOUNDS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as Partial<StoredCustomSoundsPayload> | StoredCustomSound[];
@@ -256,47 +262,6 @@ export function upsertCustomSoundInStorage(cue: ImportedAudioCue): StoredCustomS
   ];
   saveCustomSoundsListToStorage(deduped);
   return deduped;
-}
-
-export function syncMovieCustomSoundsToStorage(movie: Movie): StoredCustomSound[] {
-  const existing = loadCustomSoundsFromStorage();
-  const bySig = new Map<string, StoredCustomSound>();
-  for (const item of existing) {
-    bySig.set(cuePayloadSignature(item), item);
-  }
-
-  let changed = false;
-  for (const sc of movie.scenes) {
-    for (const cue of sc.audios) {
-      if (!isCustomAudioCue(cue)) continue;
-      const payloadAudio = cue.audioData || cue.playlist?.find((p) => p.audioData)?.audioData || '';
-      const payloadMidi = cue.midiData || cue.playlist?.find((p) => p.midiData)?.midiData;
-      if (!payloadAudio && !payloadMidi) continue;
-      const category = inferCueCategory(cue);
-      const entry: StoredCustomSound = {
-        id: cue.id || 'csnd_' + Math.random().toString(36).substring(2, 9),
-        name:
-          cue.filename ||
-          (category === 'music' ? 'Custom Music' : category === 'sfx' ? 'Custom SFX' : 'Custom Voice'),
-        category,
-        audioData: payloadAudio,
-        ...(payloadMidi ? { midiData: payloadMidi, isMidi: true } : {}),
-        ...(cue.waitForFinish ? { waitForFinish: true } : {}),
-        savedAt: Date.now(),
-      };
-      const sig = cuePayloadSignature(entry);
-      if (!bySig.has(sig)) {
-        bySig.set(sig, entry);
-        changed = true;
-      }
-    }
-  }
-
-  const nextList = Array.from(bySig.values()).sort((a, b) => b.savedAt - a.savedAt);
-  if (changed) {
-    saveCustomSoundsListToStorage(nextList);
-  }
-  return nextList;
 }
 
 export function removeCustomSoundFromStorage(id: string): StoredCustomSound[] {

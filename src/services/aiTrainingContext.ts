@@ -225,13 +225,13 @@ Black, White, Sky and Space: GE-Black Background
      * Set bgColorHex intentionally for BOTH stationary (isScrolling: false) AND scrolling (isScrolling: true) textBoxes: use "transparent" for floating borderless text over the scene, OR a solid/colored "#rrggbb" box (e.g. "#000000", "#1b0e36", "#7f1d1d", "#0f172a", "#fef3c7", "#14532d") for colored title cards, dialogue boxes, or tinted credit panels!
      * Always pair high-contrast colorHex (e.g. "#fef08a", "#ffffff", "#38bdf8", "#0f172a") with bgColorHex. Keep captions non-overlapping.
 
-7. FRAME-SPECIFIC MIDI CHANGES, ONLINE MIDIS & SFX (NO VOICES), AND 3DMM AUDIO (SOUND.3TH / .3MM):
+7. FRAME-SPECIFIC MIDI CHANGES, WEB-SURFED MIDIS & SFX (NO VOICES), AND 3DMM AUDIO (SOUND.3TH):
    - Use ONLY exact names from catalogSummary.sounds in audioCues[].
    - catalogSummary.sounds includes:
-     * FRESHLY DISCOVERED ONLINE MIDIs (isMidi: true, sourceLabel: "Online MIDI") and ONLINE SOUND EFFECTS (category: "sfx", sourceLabel: "Online SFX") fetched from the internet for this movie! Online audio NEVER includes voices—ALWAYS prefer using discovered Online MIDIs and Online SFX in scenes alongside classic 3DMM tracks!
-     * Authentic MIDI music tracks from SNDS.3CN / SOUND.3TH / other .3MM movies (isMidi: true), custom SFX & voices embedded inside other .3MM movies (marked with a .3MM sourceLabel), AND standard 3DMM SFX/speech.
-   - CHANGE MIDI MUSIC AT SPECIFIC FRAMES WITHIN A SCENE: You do NOT have to keep one MIDI track for a whole scene! Place a mood-setting MIDI at frame 0 (loop: true) and switch to another MIDI track at a dramatic twist/action frame inside the SAME scene (e.g. an Online MIDI or "Mystery Evil Theme" at frame 0 -> switch to "Danger" or another Online MIDI when a chase begins!).
-   - ADD SFX & VOICES AT EXACT ACTION FRAMES: Place 1–5+ Online SFX, custom .3MM SFX, standard SFX, and .3MM/TTS voice cues on the EXACT frame(s) where an impact, pop-in, explosion, entrance, reaction, or spoken line happens inside the scene! Use ttsVoices (SAPI4) and built-in/sample speech clips ONLY for spoken character dialogue (never expect voices from online searches).
+     * FRESHLY WEB-SURFED MIDIs (isMidi: true, sourceLabel starting with "Web Surfed MIDI") and NON-VOICE SOUND EFFECTS (category: "sfx", sourceLabel starting with "Web Surfed SFX") discovered by AI across BitMidi, VGMusic, MidiWorld, Wikimedia Commons, Internet Archive, and Google Search specifically for this movie! Online audio NEVER includes voices—ALWAYS use discovered Web Surfed MIDIs and Web Surfed SFX in matching scenes alongside classic 3DMM tracks!
+     * Authentic built-in MIDI music tracks, SFX, and stock voices from SNDS.3CN / SOUND.3TH.
+   - CHANGE MIDI MUSIC AT SPECIFIC FRAMES WITHIN A SCENE: You do NOT have to keep one MIDI track for a whole scene! Place a mood-setting MIDI at frame 0 (loop: true) and switch to another MIDI track at a dramatic twist/action frame inside the SAME scene (e.g. a Web Surfed MIDI or "Mystery Evil Theme" at frame 0 -> switch to another Web Surfed MIDI or tension track when a chase begins!).
+   - ADD SFX & VOICES AT EXACT ACTION FRAMES: Place 1–5+ Web Surfed SFX or built-in 3DMM SFX cues on the EXACT frame(s) where an impact, pop-in, explosion, entrance, or reaction happens inside the scene! Use ttsVoices (SAPI4) and built-in stock SVTH speech clips ONLY for spoken character dialogue (never expect voices from online searches).
 
 8. SAPI4 SPOKEN CHARACTER VOICES (ttsVoices — MULTI-VOICE CASTING AT SPECIFIC FRAMES):
    - You can generate REAL synthesized spoken dialogue using ttsVoices (powered by SAPI4 TTS) placed at ANY specific frame(s) in a scene!
