@@ -22,6 +22,7 @@ import {
   LoadedBackgroundView,
   loadTemplate,
   loadThreeDmmCatalog,
+  preloadMovieAssets,
   preloadThreeDmmAssets,
   ThreeDmmCatalog,
 } from './services/threeDmmEngine';
@@ -102,6 +103,8 @@ export default function App() {
   const [showPlotBanner, setShowPlotBanner] = useState(true);
   const [soundCatalog, setSoundCatalog] = useState<CatalogSoundItem[]>([]);
   const [isSaving, setIsSaving] = useState(false);
+  const [isImportingMovie, setIsImportingMovie] = useState(false);
+  const importJobIdRef = useRef(0);
   const [statusMessage, setStatusMessage] = useState('Loading real Microsoft 3DMM assets...');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -320,7 +323,7 @@ export default function App() {
         const holdingBoxes = activeScrollingAtFrame(activeScene, intFrame);
         if (holdingBoxes.length > 0) {
           const nextElapsed = (playheadRef.current.scrollElapsedSec || 0) + dt;
-          if (nextElapsed >= 45) {
+          if (nextElapsed >= 180) {
             for (const tb of holdingBoxes) completedMap[tb.id] = true;
             playheadRef.current.scrollHoldActive = false;
             playheadRef.current.scrollElapsedSec = 0;
@@ -1754,12 +1757,12 @@ export default function App() {
   };
 
   // Import binary .3MM movies ONLY (never .json)
+  // Keeps the active movie intact and does NOT swap it in until every scene/asset finishes preloading.
   const handleLoadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
-    sound3DMM.stopAll();
-    setIsPlaying(false);
+    if (isImportingMovie) return;
 
     if (!file.name.toLowerCase().endsWith('.3mm')) {
       void sound3DMM.playUiWav('ALERT2.WAV');
@@ -1767,10 +1770,25 @@ export default function App() {
       return;
     }
 
+    const jobId = ++importJobIdRef.current;
+    setIsImportingMovie(true);
     try {
-      setStatusMessage(`Decoding binary ${file.name}...`);
+      setStatusMessage(`Decoding binary ${file.name} (keeping current movie until ready)...`);
       const ab = await file.arrayBuffer();
       const loaded = await loadOfficial3mmMovie(ab, file.name);
+      if (jobId !== importJobIdRef.current) return;
+
+      setStatusMessage(`Preloading all scenes & cast for "${loaded.title}"...`);
+      await preloadMovieAssets(loaded, (done, total) => {
+        if (jobId === importJobIdRef.current) {
+          setStatusMessage(`Loading "${loaded.title}" assets (${done}/${total})...`);
+        }
+      });
+      if (jobId !== importJobIdRef.current) return;
+
+      sound3DMM.stopAll();
+      clearTransition();
+      setIsPlaying(false);
       void sound3DMM.playUiWav('FNEW.WAV');
       isWatchedMovieActiveRef.current = false;
       setMovie(loaded);
@@ -1785,27 +1803,55 @@ export default function App() {
         scrollElapsedSec: 0,
         completedScrollIds: {},
       };
-      const firstActor = loaded.scenes[0]?.actors[0];
-      setSelectedEntityId(firstActor?.id || null);
-      setSelectedEntityType(firstActor ? 'actor' : null);
+      const firstScene = loaded.scenes[0];
+      const firstEntity =
+        firstScene?.actors[0] || firstScene?.props[0] || firstScene?.tdtTexts?.[0];
+      setSelectedEntityId(firstEntity?.id || null);
+      setSelectedEntityType(
+        firstScene?.actors[0]
+          ? 'actor'
+          : firstScene?.props[0]
+            ? 'prop'
+            : firstScene?.tdtTexts?.[0]
+              ? 'tdt'
+              : null
+      );
       setIsRecordingMovement(false);
       setStatusMessage(
-        `Loaded binary .3MM movie "${loaded.title}" (${loaded.scenes.length} scene${loaded.scenes.length === 1 ? '' : 's'})!`
+        `Loaded "${loaded.title}" (${loaded.scenes.length} scene${loaded.scenes.length === 1 ? '' : 's'}) — ready to play!`
       );
     } catch (err) {
       console.error(err);
       void sound3DMM.playUiWav('ALERT2.WAV');
       setStatusMessage('Error decoding .3MM binary movie file.');
+    } finally {
+      if (jobId === importJobIdRef.current) {
+        setIsImportingMovie(false);
+      }
     }
   };
 
   const handleLoadSample3mm = async (sampleFile: string, label: string) => {
+    if (isImportingMovie) return;
     setShowSamplesModal(false);
-    sound3DMM.stopAll();
-    setIsPlaying(false);
-    setStatusMessage(`Loading authentic ${sampleFile}...`);
+    const jobId = ++importJobIdRef.current;
+    setIsImportingMovie(true);
+    setStatusMessage(`Loading ${sampleFile} (keeping current movie until ready)...`);
     try {
       const loaded = await loadOfficial3mmMovie(assetUrl(`3dmm/samples/${sampleFile}`), label);
+      if (jobId !== importJobIdRef.current) return;
+
+      setStatusMessage(`Preloading all scenes & cast for "${label}"...`);
+      await preloadMovieAssets(loaded, (done, total) => {
+        if (jobId === importJobIdRef.current) {
+          setStatusMessage(`Loading "${sampleFile}" assets (${done}/${total})...`);
+        }
+      });
+      if (jobId !== importJobIdRef.current) return;
+
+      sound3DMM.stopAll();
+      clearTransition();
+      setIsPlaying(false);
       void sound3DMM.playUiWav('FNEW.WAV');
       isWatchedMovieActiveRef.current = false;
       setMovie(loaded);
@@ -1820,22 +1866,36 @@ export default function App() {
         scrollElapsedSec: 0,
         completedScrollIds: {},
       };
-      const firstActor = loaded.scenes[0]?.actors[0];
-      setSelectedEntityId(firstActor?.id || null);
-      setSelectedEntityType(firstActor ? 'actor' : null);
+      const firstScene = loaded.scenes[0];
+      const firstEntity =
+        firstScene?.actors[0] || firstScene?.props[0] || firstScene?.tdtTexts?.[0];
+      setSelectedEntityId(firstEntity?.id || null);
+      setSelectedEntityType(
+        firstScene?.actors[0]
+          ? 'actor'
+          : firstScene?.props[0]
+            ? 'prop'
+            : firstScene?.tdtTexts?.[0]
+              ? 'tdt'
+              : null
+      );
       setIsRecordingMovement(false);
       setStatusMessage(
-        `Loaded "${sampleFile}" (${loaded.scenes.length} scene${loaded.scenes.length > 1 ? 's' : ''}, ${loaded.scenes[0]?.audios.length || 0} audio/MIDI cues)!`
+        `Loaded "${sampleFile}" (${loaded.scenes.length} scene${loaded.scenes.length > 1 ? 's' : ''}) — ready to play!`
       );
     } catch (err) {
       console.error(err);
       void sound3DMM.playUiWav('ALERT2.WAV');
       setStatusMessage(`Failed to decode ${sampleFile}.`);
+    } finally {
+      if (jobId === importJobIdRef.current) {
+        setIsImportingMovie(false);
+      }
     }
   };
 
   const handleGenerateAiMovie = async () => {
-    if (isGeneratingAi) return;
+    if (isGeneratingAi || isImportingMovie) return;
     setAiError(null);
     setIsGeneratingAi(true);
     setStatusMessage('Asking Gemini AI director to write a plot & stage your 3DMM movie...');
@@ -1845,7 +1905,12 @@ export default function App() {
         catalog,
         soundCatalog,
       });
+      setStatusMessage(`Preloading all scenes & cast for "${generated.title}"...`);
+      await preloadMovieAssets(generated, (done, total) => {
+        setStatusMessage(`Preloading "${generated.title}" (${done}/${total})...`);
+      });
       sound3DMM.stopAll();
+      clearTransition();
       setIsPlaying(false);
       isWatchedMovieActiveRef.current = false;
       setMovie(generated);
@@ -1968,10 +2033,11 @@ export default function App() {
               void sound3DMM.playUiWav('MAPOPEN.WAV');
               setShowSamplesModal(true);
             }}
-            className="studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 text-amber-200"
+            disabled={isImportingMovie}
+            className="studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 text-amber-200 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Film size={13} />
-            <span>Sample Movies (.3MM)</span>
+            <span>{isImportingMovie ? 'Loading...' : 'Sample Movies (.3MM)'}</span>
           </button>
 
           <button
@@ -1980,7 +2046,7 @@ export default function App() {
               void sound3DMM.playUiWav('TBKOPEN.WAV');
               setShowAiModal(true);
             }}
-            disabled={catalog.scenes.length === 0}
+            disabled={catalog.scenes.length === 0 || isImportingMovie}
             title="Have Gemini AI direct a full 3DMM movie with plot, scenes, moving actors & props, camera cuts, and 2D/3D text"
             className="bg-gradient-to-b from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 disabled:opacity-45 disabled:cursor-not-allowed border-t-2 border-l-2 border-amber-200 border-r-2 border-b-2 border-r-orange-950 border-b-orange-950 px-2.5 py-1 font-bold flex items-center gap-1.5 text-[#1a0a2e] shadow"
           >
@@ -2002,7 +2068,7 @@ export default function App() {
           ) : (
             <button
               onClick={() => void handleAddPlot()}
-              disabled={!hasScene || isGeneratingPlot}
+              disabled={!hasScene || isGeneratingPlot || isImportingMovie}
               title="Ask AI to write a cohesive plot for the movie you are currently watching"
               className="studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 text-amber-200 disabled:opacity-45 disabled:cursor-not-allowed"
             >
@@ -2013,10 +2079,11 @@ export default function App() {
 
           <button
             onClick={() => fileInputRef.current?.click()}
-            className="studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 text-cyan-200"
+            disabled={isImportingMovie}
+            className="studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 text-cyan-200 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <FolderOpen size={13} />
-            <span>Open .3mm</span>
+            <span>{isImportingMovie ? 'Loading .3mm...' : 'Open .3mm'}</span>
           </button>
 
           <button

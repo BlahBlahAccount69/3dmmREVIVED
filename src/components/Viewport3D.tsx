@@ -19,6 +19,7 @@ import {
   applyTdtActionTransform,
   buildTdtTextGroup,
   ensureTemplateCostumes,
+  getCachedBackgroundView,
   instantiateTemplateRig,
   loadAction,
   loadBackgroundView,
@@ -726,7 +727,9 @@ function computeScrollingTransform(
 ): { transform: string; yPx: number; finished: boolean; hidden: boolean } {
   const boxH = outerEl?.clientHeight || 220;
   const contentH = innerEl?.offsetHeight || 0;
-  const speedPxPerSec = Math.max(14, stageWidthPx * 0.044);
+  // Original Microsoft 3DMM (TBOX.CPP kdypScroll=1, MOVIE.CPP kdtsScrolling=5, FRAMEDEF.H kdtimSecond=60):
+  // 1 stage px every 5/60 s = 12 stage-px/sec across the 544px stage coordinate space
+  const speedPxPerSec = Math.max(6, (stageWidthPx / 544) * 12);
 
   if (isCompleted) {
     const offY = -(Math.max(contentH, boxH) + 32);
@@ -1323,8 +1326,95 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   // Load real BKGD + CAM view (MBMP backdrop + ZBMP depth buffer + BRender camera + APOS points)
   useEffect(() => {
     let cancelled = false;
-    setLoadingStage(true);
 
+    const applyLoadedBgView = (bgView: LoadedBackgroundView) => {
+      if (cancelled) return;
+      bgViewRef.current = bgView;
+      setBackdropUrl(bgView.backdropDataUrl);
+      onStageViewReadyRef.current?.(bgView);
+
+      if (cameraRef.current) {
+        const cam = cameraRef.current;
+        cam.fov = bgView.fovDeg;
+        cam.aspect = 544 / 306;
+        cam.near = bgView.hither;
+        cam.far = bgView.yon;
+        cam.updateProjectionMatrix();
+
+        cam.position.copy(bgView.camPosition);
+        cam.quaternion.copy(bgView.camQuaternion);
+        cam.updateMatrixWorld();
+        cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+      }
+
+      if (depthPrePassMatRef.current && depthPrePassMeshRef.current) {
+        depthPrePassMatRef.current.uniforms.uZbmp.value = bgView.zbmpDepthTexture;
+        depthPrePassMeshRef.current.visible = Boolean(bgView.zbmpDepthTexture);
+      }
+      if (floorShadowMatRef.current && floorShadowMeshRef.current && cameraRef.current) {
+        const vp = new THREE.Matrix4().multiplyMatrices(
+          cameraRef.current.projectionMatrix,
+          cameraRef.current.matrixWorldInverse
+        );
+        floorShadowMatRef.current.uniforms.uZbmp.value = bgView.zbmpDepthTexture;
+        floorShadowMatRef.current.uniforms.uInvViewProj.value.copy(vp).invert();
+        floorShadowMeshRef.current.visible =
+          enableShadingRef.current && Boolean(bgView.zbmpDepthTexture);
+      }
+
+      if (shadowPlaneRef.current) {
+        shadowPlaneRef.current.position.copy(bgView.stageOrigin);
+        shadowPlaneRef.current.visible =
+          enableShadingRef.current && !bgView.zbmpDepthTexture;
+      }
+
+      // Aim directional shadow frustum cleanly around the active stage origin
+      const shadowCenter = bgView.stageOrigin
+        .clone()
+        .addScaledVector(bgView.camForwardXZ, 8);
+      if (keyLightRef.current) {
+        const kl = keyLightRef.current;
+        kl.target.position.copy(shadowCenter);
+        kl.target.updateMatrixWorld();
+        kl.position
+          .copy(shadowCenter)
+          .addScaledVector(bgView.camRightXZ, 26)
+          .addScaledVector(bgView.camForwardXZ, -20);
+        kl.position.y += 88;
+        kl.updateMatrixWorld();
+        kl.shadow.camera.updateProjectionMatrix();
+      }
+      if (fillLightRef.current) {
+        const fl = fillLightRef.current;
+        fl.target.position.copy(shadowCenter);
+        fl.target.updateMatrixWorld();
+        fl.position
+          .copy(shadowCenter)
+          .addScaledVector(bgView.camRightXZ, -36)
+          .addScaledVector(bgView.camForwardXZ, -18);
+        fl.position.y += 34;
+        fl.updateMatrixWorld();
+      }
+
+      const evalNow = isPlayingRef.current
+        ? (livePlayheadPropRef.current?.current?.sceneIndex === sceneIndexRef.current
+            ? livePlayheadPropRef.current.current.renderFrame
+            : currentFrameRef.current)
+        : currentFrameRef.current;
+      applyStageAtFrameRef.current(evalNow);
+      setLoadingStage(false);
+      setSyncVersion((v) => v + 1);
+    };
+
+    const cached = getCachedBackgroundView(sceneData.bkgdCno, activeCam.icam);
+    if (cached) {
+      applyLoadedBgView(cached);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLoadingStage(true);
     (async () => {
       try {
         return await loadBackgroundView(sceneData.bkgdCno, activeCam.icam);
@@ -1334,84 +1424,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         return await loadBackgroundView(sceneData.bkgdCno, activeCam.icam);
       }
     })()
-      .then((bgView) => {
-        if (cancelled) return;
-        bgViewRef.current = bgView;
-        setBackdropUrl(bgView.backdropDataUrl);
-        onStageViewReadyRef.current?.(bgView);
-
-        if (cameraRef.current) {
-          const cam = cameraRef.current;
-          cam.fov = bgView.fovDeg;
-          cam.aspect = 544 / 306;
-          cam.near = bgView.hither;
-          cam.far = bgView.yon;
-          cam.updateProjectionMatrix();
-
-          cam.position.copy(bgView.camPosition);
-          cam.quaternion.copy(bgView.camQuaternion);
-          cam.updateMatrixWorld();
-          cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
-        }
-
-        if (depthPrePassMatRef.current && depthPrePassMeshRef.current) {
-          depthPrePassMatRef.current.uniforms.uZbmp.value = bgView.zbmpDepthTexture;
-          depthPrePassMeshRef.current.visible = Boolean(bgView.zbmpDepthTexture);
-        }
-        if (floorShadowMatRef.current && floorShadowMeshRef.current && cameraRef.current) {
-          const vp = new THREE.Matrix4().multiplyMatrices(
-            cameraRef.current.projectionMatrix,
-            cameraRef.current.matrixWorldInverse
-          );
-          floorShadowMatRef.current.uniforms.uZbmp.value = bgView.zbmpDepthTexture;
-          floorShadowMatRef.current.uniforms.uInvViewProj.value.copy(vp).invert();
-          floorShadowMeshRef.current.visible =
-            enableShadingRef.current && Boolean(bgView.zbmpDepthTexture);
-        }
-
-        if (shadowPlaneRef.current) {
-          shadowPlaneRef.current.position.copy(bgView.stageOrigin);
-          shadowPlaneRef.current.visible =
-            enableShadingRef.current && !bgView.zbmpDepthTexture;
-        }
-
-        // Aim directional shadow frustum cleanly around the active stage origin
-        const shadowCenter = bgView.stageOrigin
-          .clone()
-          .addScaledVector(bgView.camForwardXZ, 8);
-        if (keyLightRef.current) {
-          const kl = keyLightRef.current;
-          kl.target.position.copy(shadowCenter);
-          kl.target.updateMatrixWorld();
-          kl.position
-            .copy(shadowCenter)
-            .addScaledVector(bgView.camRightXZ, 26)
-            .addScaledVector(bgView.camForwardXZ, -20);
-          kl.position.y += 88;
-          kl.updateMatrixWorld();
-          kl.shadow.camera.updateProjectionMatrix();
-        }
-        if (fillLightRef.current) {
-          const fl = fillLightRef.current;
-          fl.target.position.copy(shadowCenter);
-          fl.target.updateMatrixWorld();
-          fl.position
-            .copy(shadowCenter)
-            .addScaledVector(bgView.camRightXZ, -36)
-            .addScaledVector(bgView.camForwardXZ, -18);
-          fl.position.y += 34;
-          fl.updateMatrixWorld();
-        }
-
-        const evalNow = isPlayingRef.current
-          ? (livePlayheadPropRef.current?.current?.sceneIndex === sceneIndexRef.current
-              ? livePlayheadPropRef.current.current.renderFrame
-              : currentFrameRef.current)
-          : currentFrameRef.current;
-        applyStageAtFrameRef.current(evalNow);
-        setLoadingStage(false);
-        setSyncVersion((v) => v + 1);
-      })
+      .then(applyLoadedBgView)
       .catch((err) => {
         if (!cancelled) {
           console.error('Failed loading BKGD/CAM view:', err);

@@ -539,6 +539,11 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
 export interface MoviePlotDigest {
   title: string;
   sceneCount: number;
+  castAliases?: Array<{
+    actorName: string;
+    alias: string;
+    creditLine: string;
+  }>;
   scenes: Array<{
     sceneNumber: number;
     sceneName: string;
@@ -558,14 +563,24 @@ export interface MoviePlotDigest {
     }>;
     words3D: string[];
     captionsAndCredits: string[];
+    onscreen2dText?: Array<{
+      text: string;
+      isScrollingCredits: boolean;
+      startFrame: number;
+      endFrame: number;
+    }>;
     soundsAndMusic: string[];
   }>;
 }
 
 export const PLOT_GENERATOR_SYSTEM_INSTRUCTION =
   'You are a creative 3D Movie Maker story narrator helping a viewer understand the exact movie they are currently watching. ' +
-  'You receive a chronological breakdown of every scene in the movie: its setting (sceneName), camera cuts, transitions, actors and what actions they perform, props and how they behave, 3D titles (words3D), 2D captions/credits (captionsAndCredits), and audio/speech/music cues (soundsAndMusic). ' +
-  'Synthesize all of those concrete visual, text, and sound events into ONE clear, cohesive, engaging plot summary (2 to 5 sentences, plain prose — no bullet points, no markdown, no labels like "Scene 1:") that makes complete sense of the characters, conflict, twists, and ending of the movie the user is watching.';
+  'You receive a chronological breakdown of every scene in the movie: its setting (sceneName), camera cuts, transitions, actors and what actions they perform, props and how they behave, 3D titles (words3D), ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits and onscreen2dText), any detected castAliases, and audio/speech/music cues (soundsAndMusic). ' +
+  'CRITICAL RULES FOR ONSCREEN 2D TEXT & ACTOR ALIASES: ' +
+  '1) Carefully read EVERY word of the onscreen 2D text (captionsAndCredits / onscreen2dText), including dialogue captions, narration cards, title cards, signs, and opening or closing credits—this text often contains the main story and dialogue. ' +
+  '2) Check castAliases AND scan all credits and 2D/3D text for any line or title giving an actor an alias or character name (for example "Michael-Owtzain", "Michael - Owtzain", "Michael: Owtzain", "Michael as Owtzain", "Sasha ... as Rover", "Charlie - Venus Pilot #1", or "Starring: Sprog"). ' +
+  '3) Whenever credits or onscreen text assign an actor a character alias or role name, ALWAYS use that alias/character name (for instance, call him "Owtzain" instead of "Michael", or "Rover" instead of "Sasha the Dog") consistently throughout your plot summary! Only fall back to the default 3DMM actor name if no alias appears in the credits or onscreen text. ' +
+  'Synthesize all of those concrete visual, 2D/3D text, and sound events into ONE clear, cohesive, engaging plot summary (2 to 5 sentences, plain prose — no bullet points, no markdown, no labels like "Scene 1:") that makes complete sense of the characters, conflict, twists, and ending of the movie the user is watching.';
 
 export const PLOT_RESPONSE_SCHEMA = {
   type: 'OBJECT',

@@ -1943,10 +1943,115 @@ async function requestAiMoviePlan(
   return requestDirectGeminiFallback(prompt, catalogSummary, trimmedDirector);
 }
 
+function normalize2dTextPreserveLines(raw: string): string {
+  return String(raw || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 4000);
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractCastAliasesFromMovie(
+  movie: Movie
+): Array<{ actorName: string; alias: string; creditLine: string }> {
+  const actorNames = new Set<string>();
+  for (const sc of movie.scenes || []) {
+    for (const a of sc.actors || []) {
+      const nm = (a.name || '').trim();
+      if (nm) actorNames.add(nm);
+    }
+  }
+  if (actorNames.size === 0) return [];
+
+  const textLines: string[] = [];
+  for (const sc of movie.scenes || []) {
+    for (const tb of sc.textBoxes || []) {
+      const norm = normalize2dTextPreserveLines(tb.text || '');
+      if (norm) {
+        for (const ln of norm.split('\n')) {
+          const clean = ln.trim();
+          if (clean) textLines.push(clean);
+        }
+      }
+    }
+    for (const tdt of sc.tdtTexts || []) {
+      const txt = (tdt.text || '').trim();
+      if (txt) textLines.push(txt);
+    }
+  }
+
+  const found = new Map<string, { actorName: string; alias: string; creditLine: string }>();
+  const skipAliases = /^(?:himself|herself|itself|themselves|themself|actor|prop|starring|cast|credits?|the\s+end)$/i;
+
+  for (const fullActorName of actorNames) {
+    const tokens = new Set<string>([fullActorName]);
+    const firstWord = fullActorName.split(/\s+/)[0]?.trim();
+    if (firstWord && firstWord.length >= 3) {
+      tokens.add(firstWord);
+    }
+    const tokenList = Array.from(tokens).sort((a, b) => b.length - a.length);
+
+    for (const line of textLines) {
+      for (const token of tokenList) {
+        const esc = escapeRegExp(token);
+        const patterns = [
+          // e.g. "Michael-Owtzain", "Michael - Owtzain", "Michael: Owtzain", "Michael = Owtzain"
+          new RegExp(`^\\s*${esc}\\s*[-–—:=]\\s*(.+?)\\s*$`, 'i'),
+          // Inline separated list or clause e.g. "Cast: Michael-Owtzain" or "Michael-Owtzain,"
+          new RegExp(`\\b${esc}\\s*[-–—:=]\\s*([A-Za-z0-9'#.][A-Za-z0-9'#.\\- ]{1,40})`, 'i'),
+          // e.g. "Sasha...............................as Rover" or "Michael as Owtzain"
+          new RegExp(`\\b${esc}(?:[\\s.…•\\-–—]+)(?:as|plays?|starring\\s+as)\\s+([A-Za-z0-9'#.][A-Za-z0-9'#.\\- ]{1,40})`, 'i'),
+          // e.g. "Owtzain (Michael)"
+          new RegExp(`^\\s*([A-Za-z0-9'#.][A-Za-z0-9'#.\\- ]{1,40})\\s*\\(\\s*${esc}\\s*\\)`, 'i'),
+        ];
+
+        for (const rx of patterns) {
+          const m = rx.exec(line);
+          if (!m) continue;
+          const rawAlias = (m[1] || '')
+            .replace(/^["'“”‘’]+|["'“”‘’,.;:]+$/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (
+            !rawAlias ||
+            rawAlias.length < 2 ||
+            rawAlias.toLowerCase() === fullActorName.toLowerCase() ||
+            rawAlias.toLowerCase() === token.toLowerCase() ||
+            skipAliases.test(rawAlias)
+          ) {
+            continue;
+          }
+          if (!found.has(fullActorName)) {
+            found.set(fullActorName, {
+              actorName: fullActorName,
+              alias: rawAlias,
+              creditLine: line.slice(0, 160),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(found.values());
+}
+
 export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
+  const castAliases = extractCastAliasesFromMovie(movie);
+  const aliasByActor = new Map<string, string>(
+    castAliases.map((entry) => [entry.actorName.toLowerCase(), entry.alias])
+  );
+
   return {
     title: movie.title || 'Untitled Movie',
     sceneCount: movie.scenes.length,
+    ...(castAliases.length > 0 ? { castAliases } : {}),
     scenes: movie.scenes.map((sc, sIdx) => {
       const actors = sc.actors.map((a) => {
         const actionsSet: string[] = [];
@@ -1968,8 +2073,9 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         const moves =
           Boolean(firstKf && lastKf) &&
           Math.hypot(lastKf.x - firstKf.x, lastKf.y - firstKf.y, lastKf.z - firstKf.z) > 0.75;
+        const resolvedAlias = aliasByActor.get((a.name || '').trim().toLowerCase());
         return {
-          name: a.name,
+          name: resolvedAlias ? `${resolvedAlias} (${a.name})` : a.name,
           actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
           ...(moves ? { moves: true } : {}),
           ...(kfs[0]?.visible === false ? { appearsMidScene: true } : {}),
@@ -1996,9 +2102,15 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
       });
 
       const words3D = (sc.tdtTexts || []).map((t) => t.text).filter(Boolean);
-      const captionsAndCredits = (sc.textBoxes || [])
-        .map((tb) => tb.text.replace(/\s+/g, ' ').trim().slice(0, 220))
-        .filter(Boolean);
+      const onscreen2dText = (sc.textBoxes || [])
+        .map((tb) => ({
+          text: normalize2dTextPreserveLines(tb.text || ''),
+          isScrollingCredits: Boolean(tb.isScrolling),
+          startFrame: tb.startFrame,
+          endFrame: tb.endFrame,
+        }))
+        .filter((tb) => tb.text.length > 0);
+      const captionsAndCredits = onscreen2dText.map((tb) => tb.text);
       const soundsAndMusic = sc.audios
         .filter((aud) => !aud.isStopper)
         .map((aud) => aud.filename)
@@ -2014,6 +2126,7 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         props,
         words3D,
         captionsAndCredits,
+        ...(onscreen2dText.length > 0 ? { onscreen2dText } : {}),
         soundsAndMusic,
       };
     }),

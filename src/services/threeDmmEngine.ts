@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { TdtAction } from '../types/movie';
 import { ChunkyFile, ChunkMeta, getArchive } from './chunkyParser';
 import {
   parseGL,
@@ -17,7 +16,7 @@ import {
   mbmpToDataUrl,
   Palette256,
 } from './mbmpDecoder';
-import { PropAction } from '../types/movie';
+import { Movie, PropAction, TdtAction } from '../types/movie';
 import { assetUrl } from '../utils/assetUrl';
 
 export interface CatalogActorItem {
@@ -145,8 +144,13 @@ export interface ParsedTdfFont {
 let catalogPromise: Promise<ThreeDmmCatalog> | null = null;
 const templateCache = new Map<string, Promise<ParsedTemplate>>();
 const bgViewCache = new Map<string, Promise<LoadedBackgroundView>>();
+const resolvedBgViewCache = new Map<string, LoadedBackgroundView>();
 const directMtrlCache = new Map<string, Promise<THREE.Material | null>>();
 const tdfFontCache = new Map<number, Promise<ParsedTdfFont | null>>();
+
+export function getCachedBackgroundView(bkgdCno: number, icam: number): LoadedBackgroundView | null {
+  return resolvedBgViewCache.get(`${bkgdCno}:${icam}`) || null;
+}
 
 /**
  * Loads the complete official catalog from ACTOR.3TH, PROP.3TH, BKGDS.3TH, TMPLS.3CN, and BKGDS.3CN:
@@ -2064,7 +2068,7 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
       );
     }
 
-    return {
+    const loadedView: LoadedBackgroundView = {
       bkgdCno,
       bkgdName: (bkgdMeta.name || `Background ${bkgdCno}`).replace(/\s+Background$/i, ''),
       icam,
@@ -2083,10 +2087,13 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
       zbmpDepthTexture,
       lights,
     };
+    resolvedBgViewCache.set(key, loadedView);
+    return loadedView;
   })();
 
   const tracked = p.catch((err) => {
     bgViewCache.delete(key);
+    resolvedBgViewCache.delete(key);
     throw err;
   });
   bgViewCache.set(key, tracked);
@@ -2122,4 +2129,146 @@ export function preloadThreeDmmAssets(catalog: ThreeDmmCatalog): Promise<void> {
 
   return preloadPromise;
 }
+
+/**
+ * Preloads EVERY background camera view, template, custom costume/material, action animation,
+ * TDT 3D font/material, and needed sound font across ALL scenes of an imported or generated Movie
+ * before it replaces the active movie in the UI so playback never stalls or loads mid-movie.
+ */
+export async function preloadMovieAssets(
+  movie: Movie,
+  onProgress?: (done: number, total: number) => void
+): Promise<void> {
+  if (!movie.scenes || movie.scenes.length === 0) return;
+
+  const viewKeys = new Map<string, { bkgdCno: number; icam: number }>();
+  const tmplSpecs = new Map<
+    number,
+    { cmids: Set<number>; mtrls: Set<number>; anids: Set<number>; actionNames: Set<string> }
+  >();
+  const tdfCnos = new Set<number>();
+  const directMtrls = new Set<number>();
+
+  const ensureTmplSpec = (tmplCno: number) => {
+    let spec = tmplSpecs.get(tmplCno);
+    if (!spec) {
+      spec = {
+        cmids: new Set<number>(),
+        mtrls: new Set<number>(),
+        anids: new Set<number>([0]),
+        actionNames: new Set<string>(),
+      };
+      tmplSpecs.set(tmplCno, spec);
+    }
+    return spec;
+  };
+
+  for (const sc of movie.scenes) {
+    viewKeys.set(`${sc.bkgdCno}:${sc.icam}`, { bkgdCno: sc.bkgdCno, icam: sc.icam });
+    for (const cut of sc.cameraCuts || []) {
+      viewKeys.set(`${sc.bkgdCno}:${cut.icam}`, { bkgdCno: sc.bkgdCno, icam: cut.icam });
+    }
+
+    for (const actor of sc.actors) {
+      const spec = ensureTmplSpec(actor.tmplCno);
+      spec.anids.add(actor.anid);
+      if (actor.actionKeyframes) {
+        Object.values(actor.actionKeyframes).forEach((k) => spec.anids.add(k.anid));
+      }
+      if (actor.costumeCmids) {
+        actor.costumeCmids.forEach((c) => {
+          if (c >= 0) spec.cmids.add(c);
+        });
+      }
+      if (actor.costumeMtrls) {
+        actor.costumeMtrls.forEach((ov) => spec.mtrls.add(ov.mtrlCno));
+      }
+    }
+
+    for (const prop of sc.props) {
+      const spec = ensureTmplSpec(prop.tmplCno);
+      if (prop.anid !== undefined) spec.anids.add(prop.anid);
+      if (prop.action) spec.actionNames.add(prop.action.trim().toLowerCase());
+      if (prop.actionKeyframes) {
+        Object.values(prop.actionKeyframes).forEach((k) => {
+          if (k.anid !== undefined) spec.anids.add(k.anid);
+          if (k.action) spec.actionNames.add(k.action.trim().toLowerCase());
+        });
+      }
+      if (prop.costumeCmids) {
+        prop.costumeCmids.forEach((c) => {
+          if (c >= 0) spec.cmids.add(c);
+        });
+      }
+      if (prop.costumeMtrls) {
+        prop.costumeMtrls.forEach((ov) => spec.mtrls.add(ov.mtrlCno));
+      }
+    }
+
+    for (const tdt of sc.tdtTexts || []) {
+      tdfCnos.add(tdt.tdfCno);
+      if (tdt.mtrlCno !== undefined) {
+        directMtrls.add(tdt.mtrlCno);
+      }
+    }
+  }
+
+  const totalTasks = Math.max(1, viewKeys.size + tmplSpecs.size + tdfCnos.size);
+  let completedTasks = 0;
+  const tick = () => {
+    completedTasks++;
+    onProgress?.(completedTasks, totalTasks);
+  };
+  onProgress?.(0, totalTasks);
+
+  const viewPromises = Array.from(viewKeys.values()).map(async ({ bkgdCno, icam }) => {
+    try {
+      await loadBackgroundView(bkgdCno, icam);
+    } catch {
+      // Ignore individual missing view
+    } finally {
+      tick();
+    }
+  });
+
+  const tmplPromises = Array.from(tmplSpecs.entries()).map(async ([tmplCno, spec]) => {
+    try {
+      const tmpl = await loadTemplate(tmplCno);
+      const allAnids = new Set<number>(spec.anids);
+      if (tmpl.actions.length > 0 && spec.actionNames.size > 0) {
+        for (const a of tmpl.actions) {
+          if (spec.actionNames.has(a.name.trim().toLowerCase())) {
+            allAnids.add(a.anid);
+          }
+        }
+      }
+      await Promise.all([
+        spec.cmids.size > 0
+          ? ensureTemplateCostumes(tmpl, Array.from(spec.cmids)).catch(() => {})
+          : Promise.resolve(),
+        ...Array.from(spec.mtrls).map((mCno) => loadDirectMtrl(mCno).catch(() => null)),
+        ...Array.from(allAnids).map((anid) => loadAction(tmpl, anid).catch(() => null)),
+      ]);
+    } catch {
+      // Ignore individual template failure
+    } finally {
+      tick();
+    }
+  });
+
+  const tdfPromises = Array.from(tdfCnos).map(async (tdfCno) => {
+    try {
+      await loadTdfFont(tdfCno);
+    } catch {
+      // Ignore individual TDF failure
+    } finally {
+      tick();
+    }
+  });
+
+  const mtrlPromises = Array.from(directMtrls).map((mCno) => loadDirectMtrl(mCno).catch(() => null));
+
+  await Promise.all([...viewPromises, ...tmplPromises, ...tdfPromises, ...mtrlPromises]);
+}
+
 
