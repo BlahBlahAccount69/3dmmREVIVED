@@ -11,6 +11,8 @@ export interface CatalogSoundItem {
   isMidi: boolean;
   sampleFile?: string;
   midiFileUrl?: string;
+  onlineDataUrl?: string;
+  onlineUrl?: string;
   sourceLabel?: string;
   aiOnly?: boolean;
 }
@@ -1054,6 +1056,23 @@ class Sound3DMMManager {
     const resampled = await offlineCtx.startRendering();
     const wavBlob = encodeAudioBufferTo3dmmWav(resampled);
     return blobToBase64(wavBlob);
+  }
+
+  /**
+   * Decodes an audio DataURL (downloaded SFX WAV/MP3/OGG) and formats it into
+   * 11,025 Hz Mono 8-bit -> Microsoft ADPCM RIFF WAV DataURL.
+   */
+  public async formatAudioDataUrlTo3dmmWav(
+    audioDataUrl: string,
+    maxSeconds = 12.0
+  ): Promise<string> {
+    const mimeMatch = audioDataUrl.match(/^data:([^;]+);base64,/i);
+    const mimeType = mimeMatch?.[1] || 'audio/wav';
+    const bytes = base64ToBytes(audioDataUrl);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: mimeType });
+    return this.bitcrushAudioBlob(blob, maxSeconds);
   }
 }
 

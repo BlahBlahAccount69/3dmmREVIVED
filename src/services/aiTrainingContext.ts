@@ -225,11 +225,13 @@ Black, White, Sky and Space: GE-Black Background
      * Set bgColorHex intentionally for BOTH stationary (isScrolling: false) AND scrolling (isScrolling: true) textBoxes: use "transparent" for floating borderless text over the scene, OR a solid/colored "#rrggbb" box (e.g. "#000000", "#1b0e36", "#7f1d1d", "#0f172a", "#fef3c7", "#14532d") for colored title cards, dialogue boxes, or tinted credit panels!
      * Always pair high-contrast colorHex (e.g. "#fef08a", "#ffffff", "#38bdf8", "#0f172a") with bgColorHex. Keep captions non-overlapping.
 
-7. FRAME-SPECIFIC MIDI CHANGES, CUSTOM SOUND EFFECTS & VOICES (SOUND.3TH / .3MM):
+7. FRAME-SPECIFIC MIDI CHANGES, ONLINE MIDIS & SFX (NO VOICES), AND 3DMM AUDIO (SOUND.3TH / .3MM):
    - Use ONLY exact names from catalogSummary.sounds in audioCues[].
-   - catalogSummary.sounds includes rich MIDI music tracks used across the trained 3DMM movies (from SNDS.3CN / SOUND.3TH, marked isMidi: true), custom SFX & voices embedded inside other .3MM movies (marked with a .3MM sourceLabel such as VENUS31.3MM's "static.wav", "look3.wav", "mega.wav", "ebase.WAV", THEBOOK.3MM's "Ahhh! (Echo)", WHERE.3MM's "Rover (Short)", HOSPITAL.3MM/THETHIEF.3MM/SPACE.3MM clips), AND standard 3DMM SFX/speech.
-   - CHANGE MIDI MUSIC AT SPECIFIC FRAMES WITHIN A SCENE: You do NOT have to keep one MIDI track for a whole scene! Place a mood-setting MIDI at frame 0 (loop: true) and switch to another MIDI track at a dramatic twist/action frame inside the SAME scene (e.g. "Mystery Evil Theme" at frame 0 -> switch to "Danger" or "rockin Z" at frame 24 when a chase begins, or "Happy End" when the hero wins!).
-   - ADD SFX & VOICES AT EXACT ACTION FRAMES: Place 1–5+ custom .3MM SFX, standard SFX, and .3MM/TTS voice cues on the EXACT frame(s) where an impact, pop-in, explosion, entrance, reaction, or spoken line happens inside the scene!
+   - catalogSummary.sounds includes:
+     * FRESHLY DISCOVERED ONLINE MIDIs (isMidi: true, sourceLabel: "Online MIDI") and ONLINE SOUND EFFECTS (category: "sfx", sourceLabel: "Online SFX") fetched from the internet for this movie! Online audio NEVER includes voices—ALWAYS prefer using discovered Online MIDIs and Online SFX in scenes alongside classic 3DMM tracks!
+     * Authentic MIDI music tracks from SNDS.3CN / SOUND.3TH / other .3MM movies (isMidi: true), custom SFX & voices embedded inside other .3MM movies (marked with a .3MM sourceLabel), AND standard 3DMM SFX/speech.
+   - CHANGE MIDI MUSIC AT SPECIFIC FRAMES WITHIN A SCENE: You do NOT have to keep one MIDI track for a whole scene! Place a mood-setting MIDI at frame 0 (loop: true) and switch to another MIDI track at a dramatic twist/action frame inside the SAME scene (e.g. an Online MIDI or "Mystery Evil Theme" at frame 0 -> switch to "Danger" or another Online MIDI when a chase begins!).
+   - ADD SFX & VOICES AT EXACT ACTION FRAMES: Place 1–5+ Online SFX, custom .3MM SFX, standard SFX, and .3MM/TTS voice cues on the EXACT frame(s) where an impact, pop-in, explosion, entrance, reaction, or spoken line happens inside the scene! Use ttsVoices (SAPI4) and built-in/sample speech clips ONLY for spoken character dialogue (never expect voices from online searches).
 
 8. SAPI4 SPOKEN CHARACTER VOICES (ttsVoices — MULTI-VOICE CASTING AT SPECIFIC FRAMES):
    - You can generate REAL synthesized spoken dialogue using ttsVoices (powered by SAPI4 TTS) placed at ANY specific frame(s) in a scene!
@@ -536,6 +538,17 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
   };
 }
 
+export interface PlotSpatialPoint {
+  frame: number;
+  x: number;
+  y: number;
+  z: number;
+  facing?: string;
+  place: string;
+  visible?: boolean;
+  action?: string;
+}
+
 export interface MoviePlotDigest {
   title: string;
   sceneCount: number;
@@ -549,19 +562,54 @@ export interface MoviePlotDigest {
     sceneName: string;
     durationSeconds: number;
     transition?: string;
+    coordSystem?: string;
     cameraCutsCount: number;
+    cameraCuts?: Array<{
+      frame: number;
+      viewIndex: number;
+    }>;
     actors: Array<{
       name: string;
       actions: string[];
       moves?: boolean;
       appearsMidScene?: boolean;
       disappearsMidScene?: boolean;
+      startPosition?: PlotSpatialPoint;
+      endPosition?: PlotSpatialPoint;
+      distanceMoved?: number;
+      movementSummary?: string;
+      pathWaypoints?: PlotSpatialPoint[];
+      actionTimeline?: Array<{ frame: number; action: string }>;
     }>;
     props: Array<{
       name: string;
       actions: string[];
+      moves?: boolean;
+      appearsMidScene?: boolean;
+      disappearsMidScene?: boolean;
+      startPosition?: PlotSpatialPoint;
+      endPosition?: PlotSpatialPoint;
+      distanceMoved?: number;
+      movementSummary?: string;
+      pathWaypoints?: PlotSpatialPoint[];
+      actionTimeline?: Array<{ frame: number; action: string }>;
+      scaleSummary?: string;
     }>;
     words3D: string[];
+    words3DDetails?: Array<{
+      text: string;
+      actions: string[];
+      moves?: boolean;
+      appearsMidScene?: boolean;
+      disappearsMidScene?: boolean;
+      startPosition?: PlotSpatialPoint;
+      endPosition?: PlotSpatialPoint;
+      distanceMoved?: number;
+      movementSummary?: string;
+      pathWaypoints?: PlotSpatialPoint[];
+      actionTimeline?: Array<{ frame: number; action: string }>;
+    }>;
+    spatialInteractions?: string[];
     captionsAndCredits: string[];
     onscreen2dText?: Array<{
       text: string;
@@ -575,12 +623,13 @@ export interface MoviePlotDigest {
 
 export const PLOT_GENERATOR_SYSTEM_INSTRUCTION =
   'You are a creative 3D Movie Maker story narrator helping a viewer understand the exact movie they are currently watching. ' +
-  'You receive a chronological breakdown of every scene in the movie: its setting (sceneName), camera cuts, transitions, actors and what actions they perform, props and how they behave, 3D titles (words3D), ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits and onscreen2dText), any detected castAliases, and audio/speech/music cues (soundsAndMusic). ' +
-  'CRITICAL RULES FOR ONSCREEN 2D TEXT & ACTOR ALIASES: ' +
-  '1) Carefully read EVERY word of the onscreen 2D text (captionsAndCredits / onscreen2dText), including dialogue captions, narration cards, title cards, signs, and opening or closing credits—this text often contains the main story and dialogue. ' +
-  '2) Check castAliases AND scan all credits and 2D/3D text for any line or title giving an actor an alias or character name (for example "Michael-Owtzain", "Michael - Owtzain", "Michael: Owtzain", "Michael as Owtzain", "Sasha ... as Rover", "Charlie - Venus Pilot #1", or "Starring: Sprog"). ' +
-  '3) Whenever credits or onscreen text assign an actor a character alias or role name, ALWAYS use that alias/character name (for instance, call him "Owtzain" instead of "Michael", or "Rover" instead of "Sasha the Dog") consistently throughout your plot summary! Only fall back to the default 3DMM actor name if no alias appears in the credits or onscreen text. ' +
-  'Synthesize all of those concrete visual, 2D/3D text, and sound events into ONE clear, cohesive, engaging plot summary (2 to 5 sentences, plain prose — no bullet points, no markdown, no labels like "Scene 1:") that makes complete sense of the characters, conflict, twists, and ending of the movie the user is watching.';
+  'You receive a chronological breakdown of every scene in the movie: its setting (sceneName), camera cuts, transitions, actors with their actions, exact positions and movement paths (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), props with their actions, sizes, positions and movements (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), 3D titles with their positions and movements (words3D / words3DDetails), spatialInteractions (who starts next to, approaches, passes near, flies/drops near, or moves away from whom/what), ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits and onscreen2dText), any detected castAliases, and audio/speech/music cues (soundsAndMusic). ' +
+  'CRITICAL RULES FOR SPATIAL POSITIONS, MOVEMENTS, 2D TEXT & ACTOR ALIASES: ' +
+  '1) Use the exact spatial positions and movements of actors, props, and 3D words (startPosition, endPosition, pathWaypoints, movementSummary, and spatialInteractions) so your plot accurately reflects WHERE things are placed and WHERE characters or objects travel, approach, collide, rise, fall, appear, or exit in each scene (do NOT invent random movements that contradict the coordinates!). ' +
+  '2) Carefully read EVERY word of the onscreen 2D text (captionsAndCredits / onscreen2dText), including dialogue captions, narration cards, title cards, signs, and opening or closing credits—this text often contains the main story and dialogue. ' +
+  '3) Check castAliases AND scan all credits and 2D/3D text for any line or title giving an actor an alias or character name (for example "Michael-Owtzain", "Michael - Owtzain", "Michael: Owtzain", "Michael as Owtzain", "Sasha ... as Rover", "Charlie - Venus Pilot #1", or "Starring: Sprog"). ' +
+  '4) Whenever credits or onscreen text assign an actor a character alias or role name, ALWAYS use that alias/character name (for instance, call him "Owtzain" instead of "Michael", or "Rover" instead of "Sasha the Dog") consistently throughout your plot summary! Only fall back to the default 3DMM actor name if no alias appears in the credits or onscreen text. ' +
+  'Synthesize all of those concrete visual, spatial/movement, 2D/3D text, and sound events into ONE clear, cohesive, engaging plot summary (2 to 5 sentences, plain prose — no bullet points, no markdown, no labels like "Scene 1:") that makes complete sense of the characters, conflict, twists, and ending of the movie the user is watching.';
 
 export const PLOT_RESPONSE_SCHEMA = {
   type: 'OBJECT',

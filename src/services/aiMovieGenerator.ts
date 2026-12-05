@@ -17,6 +17,9 @@ import {
   CatalogActorItem,
   CatalogPropItem,
   CatalogSceneItem,
+  getCachedBackgroundView,
+  loadBackgroundView,
+  LoadedBackgroundView,
   loadTdtMaterialSwatches,
   loadTemplate,
   normalizeTdtActionName,
@@ -37,6 +40,7 @@ import {
   type MoviePlotDigest,
   PLOT_GENERATOR_SYSTEM_INSTRUCTION,
   PLOT_RESPONSE_SCHEMA,
+  type PlotSpatialPoint,
 } from './aiTrainingContext';
 import { selectFullTrainedCorpusContext, type TrainingCorpus } from './trainedCorpusFormatter';
 import { getArchive } from './chunkyParser';
@@ -2042,6 +2046,279 @@ function extractCastAliasesFromMovie(
   return Array.from(found.values());
 }
 
+function roundCoord(n: number): number {
+  return Math.round((Number.isFinite(n) ? n : 0) * 10) / 10;
+}
+
+function describeFacingYaw(rotY: number): string {
+  const twoPi = Math.PI * 2;
+  let a = rotY % twoPi;
+  if (a > Math.PI) a -= twoPi;
+  if (a <= -Math.PI) a += twoPi;
+  const deg = (a * 180) / Math.PI;
+  if (Math.abs(deg) <= 25) return 'toward camera';
+  if (deg > 25 && deg <= 68) return 'front-right';
+  if (deg > 68 && deg <= 112) return 'right';
+  if (deg > 112 && deg <= 155) return 'back-right';
+  if (deg > 155 || deg <= -155) return 'away from camera';
+  if (deg < -25 && deg >= -68) return 'front-left';
+  if (deg < -68 && deg >= -112) return 'left';
+  return 'back-left';
+}
+
+function describeStagePlacement(x: number, y: number, z: number, stageAligned: boolean): string {
+  if (!stageAligned) {
+    const height = y >= 4 ? `elevated(y=${roundCoord(y)})` : y <= -1.5 ? `low(y=${roundCoord(y)})` : 'ground';
+    return `world(${roundCoord(x)}, ${roundCoord(y)}, ${roundCoord(z)}) ${height}`;
+  }
+  const lr =
+    x <= -6 ? 'far left' : x < -1.8 ? 'left' : x >= 6 ? 'far right' : x > 1.8 ? 'right' : 'center';
+  const depth = z >= 3 ? 'foreground' : z <= -3 ? 'background' : 'midground';
+  const vert =
+    y >= 6 ? 'high in air' : y >= 1.5 ? 'elevated' : y <= -1.2 ? 'below ground' : 'ground';
+  return `${lr} ${depth} (${vert})`;
+}
+
+function toStageRelativePoint(
+  kf: KeyframePosition,
+  isWorldMode: boolean,
+  baseBgView: LoadedBackgroundView | null
+): { x: number; y: number; z: number; rotY: number; stageAligned: boolean } {
+  if (!isWorldMode || !baseBgView) {
+    return {
+      x: kf.x,
+      y: kf.y,
+      z: kf.z,
+      rotY: kf.rotY || 0,
+      stageAligned: !isWorldMode,
+    };
+  }
+  const o = baseBgView.stageOrigin;
+  const r = baseBgView.camRightXZ;
+  const f = baseBgView.camForwardXZ;
+  const dx = kf.x - o.x;
+  const dy = kf.y - o.y;
+  const dz = kf.z - o.z;
+  const det = r.x * -f.z - -f.x * r.z;
+  let sx = dx;
+  let sz = dz;
+  if (Math.abs(det) > 1e-6) {
+    sx = (-f.z * dx + f.x * dz) / det;
+    sz = (-r.z * dx + r.x * dz) / det;
+  }
+  const facingCamRotY = Math.atan2(-f.x, -f.z);
+  return {
+    x: sx,
+    y: dy,
+    z: sz,
+    rotY: (kf.rotY || 0) - facingCamRotY,
+    stageAligned: true,
+  };
+}
+
+function simplifyEntityWaypoints<
+  T extends {
+    x: number;
+    y: number;
+    z: number;
+    isSpecial: boolean;
+  },
+>(points: T[], maxPoints = 7): T[] {
+  if (points.length <= maxPoints) return points;
+  const keepIndices = new Set<number>([0, points.length - 1]);
+  for (let i = 1; i < points.length - 1; i++) {
+    if (points[i].isSpecial && keepIndices.size < maxPoints - 2) {
+      keepIndices.add(i);
+    }
+  }
+  const pointToSegmentDist = (
+    p: { x: number; y: number; z: number },
+    a: { x: number; y: number; z: number },
+    b: { x: number; y: number; z: number }
+  ) => {
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const abz = b.z - a.z;
+    const lenSq = abx * abx + aby * aby + abz * abz;
+    if (lenSq < 1e-8) return Math.hypot(p.x - a.x, p.y - a.y, p.z - a.z);
+    const t = Math.max(
+      0,
+      Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby + (p.z - a.z) * abz) / lenSq)
+    );
+    return Math.hypot(p.x - (a.x + t * abx), p.y - (a.y + t * aby), p.z - (a.z + t * abz));
+  };
+
+  while (keepIndices.size < maxPoints) {
+    const sortedKept = Array.from(keepIndices).sort((a, b) => a - b);
+    let bestIdx = -1;
+    let bestDist = 0.35;
+    for (let s = 0; s < sortedKept.length - 1; s++) {
+      const i0 = sortedKept[s];
+      const i1 = sortedKept[s + 1];
+      for (let k = i0 + 1; k < i1; k++) {
+        const d = pointToSegmentDist(points[k], points[i0], points[i1]);
+        if (d > bestDist) {
+          bestDist = d;
+          bestIdx = k;
+        }
+      }
+    }
+    if (bestIdx < 0) break;
+    keepIndices.add(bestIdx);
+  }
+
+  return Array.from(keepIndices)
+    .sort((a, b) => a - b)
+    .map((idx) => points[idx]);
+}
+
+function summarizeEntityMotion(params: {
+  keyframes: Record<number, KeyframePosition> | undefined;
+  actionTimeline: Array<{ frame: number; action: string }>;
+  isWorldMode: boolean;
+  baseBgView: LoadedBackgroundView | null;
+}) {
+  const entries = Object.entries(params.keyframes || {})
+    .map(([fStr, kf]) => ({ frame: Number(fStr), kf }))
+    .filter((e) => Number.isFinite(e.frame) && e.kf)
+    .sort((a, b) => a.frame - b.frame);
+
+  if (entries.length === 0) {
+    return {
+      moves: false,
+      appearsMidScene: false,
+      disappearsMidScene: false,
+      movementSummary: 'stationed at default origin',
+      rawSeries: [] as Array<{ frame: number; x: number; y: number; z: number; visible: boolean }>,
+    };
+  }
+
+  const actionAtFrame = (frame: number): string | undefined => {
+    let active: string | undefined;
+    for (const ev of params.actionTimeline) {
+      if (ev.frame <= frame) active = ev.action;
+      else break;
+    }
+    return active;
+  };
+  const actionFrameSet = new Set(params.actionTimeline.map((a) => a.frame));
+
+  const mapped = entries.map((e, idx) => {
+    const conv = toStageRelativePoint(e.kf, params.isWorldMode, params.baseBgView);
+    const visible = e.kf.visible !== false;
+    const prevVisible = idx > 0 ? entries[idx - 1].kf.visible !== false : visible;
+    const visChanged = idx > 0 && visible !== prevVisible;
+    const actAt = actionFrameSet.has(e.frame) ? actionAtFrame(e.frame) : undefined;
+    return {
+      frame: e.frame,
+      x: conv.x,
+      y: conv.y,
+      z: conv.z,
+      rotY: conv.rotY,
+      visible,
+      stageAligned: conv.stageAligned,
+      action: actAt || actionAtFrame(e.frame),
+      isSpecial: visChanged || actionFrameSet.has(e.frame),
+    };
+  });
+
+  const visiblePoints = mapped.filter((p) => p.visible);
+  const firstPt = mapped[0];
+  const lastPt = mapped[mapped.length - 1];
+  const firstVis = visiblePoints[0] || firstPt;
+  const lastVis = visiblePoints[visiblePoints.length - 1] || lastPt;
+
+  let pathLength = 0;
+  for (let i = 1; i < visiblePoints.length; i++) {
+    pathLength += Math.hypot(
+      visiblePoints[i].x - visiblePoints[i - 1].x,
+      visiblePoints[i].y - visiblePoints[i - 1].y,
+      visiblePoints[i].z - visiblePoints[i - 1].z
+    );
+  }
+  const directDist = Math.hypot(
+    lastVis.x - firstVis.x,
+    lastVis.y - firstVis.y,
+    lastVis.z - firstVis.z
+  );
+  const totalMoved = Math.max(pathLength, directDist);
+  const moves = totalMoved > 0.75;
+  const appearsMidScene = mapped[0].visible === false && visiblePoints.length > 0;
+  const disappearsMidScene = mapped.some((p, idx) => idx > 0 && p.visible === false);
+
+  const toSpatialPoint = (p: (typeof mapped)[number]): PlotSpatialPoint => ({
+    frame: p.frame,
+    x: roundCoord(p.x),
+    y: roundCoord(p.y),
+    z: roundCoord(p.z),
+    facing: describeFacingYaw(p.rotY),
+    place: describeStagePlacement(p.x, p.y, p.z, p.stageAligned),
+    ...(p.visible === false ? { visible: false } : {}),
+    ...(p.action ? { action: p.action } : {}),
+  });
+
+  const startPosition = toSpatialPoint(firstVis);
+  const endPosition = toSpatialPoint(lastVis);
+  const simplified = simplifyEntityWaypoints(mapped, 7).map(toSpatialPoint);
+
+  const dx = lastVis.x - firstVis.x;
+  const dy = lastVis.y - firstVis.y;
+  const dz = lastVis.z - firstVis.z;
+  const dirParts: string[] = [];
+  if (firstPt.stageAligned) {
+    if (Math.abs(dx) > 1.2) dirParts.push(dx > 0 ? 'right' : 'left');
+    if (Math.abs(dz) > 1.2) dirParts.push(dz > 0 ? 'toward camera' : 'into background');
+    if (Math.abs(dy) > 1.0) dirParts.push(dy > 0 ? `up +${roundCoord(dy)}` : `down ${roundCoord(dy)}`);
+  } else {
+    if (Math.abs(dx) > 1.2) dirParts.push(`dx=${dx > 0 ? '+' : ''}${roundCoord(dx)}`);
+    if (Math.abs(dy) > 1.0) dirParts.push(`dy=${dy > 0 ? '+' : ''}${roundCoord(dy)}`);
+    if (Math.abs(dz) > 1.2) dirParts.push(`dz=${dz > 0 ? '+' : ''}${roundCoord(dz)}`);
+  }
+
+  let movementSummary: string;
+  if (!moves) {
+    movementSummary = `stays at ${startPosition.place} (${startPosition.x}, ${startPosition.y}, ${startPosition.z}), facing ${startPosition.facing}`;
+  } else {
+    const dirLabel = dirParts.length > 0 ? ` (${dirParts.join(', ')})` : '';
+    movementSummary = `moves ${roundCoord(totalMoved)} units${dirLabel}: from ${startPosition.place} (${startPosition.x}, ${startPosition.y}, ${startPosition.z}) at f${firstVis.frame} to ${endPosition.place} (${endPosition.x}, ${endPosition.y}, ${endPosition.z}) at f${lastVis.frame}`;
+  }
+  if (appearsMidScene) {
+    movementSummary = `hidden at start, appears at f${firstVis.frame}; ` + movementSummary;
+  }
+  if (disappearsMidScene) {
+    const hideEv = mapped.find((p, idx) => idx > 0 && !p.visible);
+    if (hideEv) movementSummary += `; disappears at f${hideEv.frame}`;
+  }
+
+  const maxScale = entries.reduce((mx, e) => {
+    const s = Math.max(e.kf.scaleX ?? 1, e.kf.scaleY ?? 1, e.kf.scaleZ ?? 1);
+    return Math.max(mx, s);
+  }, 1);
+  const minScale = entries.reduce((mn, e) => {
+    const s = Math.min(e.kf.scaleX ?? 1, e.kf.scaleY ?? 1, e.kf.scaleZ ?? 1);
+    return Math.min(mn, s);
+  }, 1);
+  const scaleSummary =
+    maxScale >= 1.75
+      ? `large (up to ${roundCoord(maxScale)}x)`
+      : minScale <= 0.45
+      ? `small (down to ${roundCoord(minScale)}x)`
+      : undefined;
+
+  return {
+    moves,
+    appearsMidScene,
+    disappearsMidScene,
+    startPosition,
+    endPosition: mapped.length > 1 ? endPosition : undefined,
+    distanceMoved: roundCoord(totalMoved),
+    movementSummary,
+    pathWaypoints: simplified.length > 1 ? simplified : undefined,
+    scaleSummary,
+    rawSeries: visiblePoints.map((p) => ({ frame: p.frame, x: p.x, y: p.y, z: p.z, visible: p.visible })),
+  };
+}
+
 export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
   const castAliases = extractCastAliasesFromMovie(movie);
   const aliasByActor = new Map<string, string>(
@@ -2053,55 +2330,210 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
     sceneCount: movie.scenes.length,
     ...(castAliases.length > 0 ? { castAliases } : {}),
     scenes: movie.scenes.map((sc, sIdx) => {
+      const isWorldMode = sc.coordMode === 'world';
+      const firstCutIcam = sc.cameraCuts?.[0]?.icam ?? sc.icam ?? 0;
+      const baseBgView = isWorldMode ? getCachedBackgroundView(sc.bkgdCno, firstCutIcam) : null;
+      const stageAligned = !isWorldMode || Boolean(baseBgView);
+
+      interface SceneEntityPosTracker {
+        label: string;
+        series: Array<{ frame: number; x: number; y: number; z: number }>;
+      }
+      const sceneTrackers: SceneEntityPosTracker[] = [];
+
       const actors = sc.actors.map((a) => {
+        const timeline: Array<{ frame: number; action: string }> = [];
         const actionsSet: string[] = [];
         if (a.actionKeyframes && Object.keys(a.actionKeyframes).length > 0) {
           Object.entries(a.actionKeyframes)
             .sort(([fa], [fb]) => Number(fa) - Number(fb))
-            .forEach(([, v]) => {
+            .forEach(([fStr, v]) => {
               const nm = (v.actionName || '').trim();
-              if (nm && !actionsSet.includes(nm)) actionsSet.push(nm);
+              if (!nm) return;
+              if (!actionsSet.includes(nm)) actionsSet.push(nm);
+              timeline.push({ frame: Number(fStr), action: nm });
             });
         } else if (a.actionName) {
           actionsSet.push(a.actionName);
+          timeline.push({ frame: 0, action: a.actionName });
         }
-        const kfs = Object.entries(a.keyframes || {})
-          .sort(([fa], [fb]) => Number(fa) - Number(fb))
-          .map(([, v]) => v);
-        const firstKf = kfs[0];
-        const lastKf = kfs[kfs.length - 1];
-        const moves =
-          Boolean(firstKf && lastKf) &&
-          Math.hypot(lastKf.x - firstKf.x, lastKf.y - firstKf.y, lastKf.z - firstKf.z) > 0.75;
+
+        const motion = summarizeEntityMotion({
+          keyframes: a.keyframes,
+          actionTimeline: timeline,
+          isWorldMode,
+          baseBgView,
+        });
+
         const resolvedAlias = aliasByActor.get((a.name || '').trim().toLowerCase());
+        const displayName = resolvedAlias ? `${resolvedAlias} (${a.name})` : a.name;
+        if (motion.rawSeries.length > 0) {
+          sceneTrackers.push({ label: displayName, series: motion.rawSeries });
+        }
+
         return {
-          name: resolvedAlias ? `${resolvedAlias} (${a.name})` : a.name,
+          name: displayName,
           actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
-          ...(moves ? { moves: true } : {}),
-          ...(kfs[0]?.visible === false ? { appearsMidScene: true } : {}),
-          ...(kfs.some((k, idx) => idx > 0 && k.visible === false) ? { disappearsMidScene: true } : {}),
+          ...(motion.moves ? { moves: true } : {}),
+          ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
+          ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
+          ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
+          ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
+          ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
+          movementSummary: motion.movementSummary,
+          ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
+          ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 14) } : {}),
         };
       });
 
       const props = sc.props.map((p) => {
+        const timeline: Array<{ frame: number; action: string }> = [];
         const actionsSet: string[] = [];
         if (p.actionKeyframes && Object.keys(p.actionKeyframes).length > 0) {
           Object.entries(p.actionKeyframes)
             .sort(([fa], [fb]) => Number(fa) - Number(fb))
-            .forEach(([, v]) => {
+            .forEach(([fStr, v]) => {
               const nm = (v.action || '').trim();
-              if (nm && !actionsSet.includes(nm)) actionsSet.push(nm);
+              if (!nm) return;
+              if (!actionsSet.includes(nm)) actionsSet.push(nm);
+              timeline.push({ frame: Number(fStr), action: nm });
             });
         } else if (p.action) {
           actionsSet.push(p.action);
+          timeline.push({ frame: 0, action: p.action });
         }
+
+        const motion = summarizeEntityMotion({
+          keyframes: p.keyframes,
+          actionTimeline: timeline,
+          isWorldMode,
+          baseBgView,
+        });
+        if (motion.rawSeries.length > 0) {
+          sceneTrackers.push({ label: p.name, series: motion.rawSeries });
+        }
+
         return {
           name: p.name,
           actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+          ...(motion.moves ? { moves: true } : {}),
+          ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
+          ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
+          ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
+          ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
+          ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
+          movementSummary: motion.movementSummary,
+          ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
+          ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 12) } : {}),
+          ...(motion.scaleSummary ? { scaleSummary: motion.scaleSummary } : {}),
         };
       });
 
       const words3D = (sc.tdtTexts || []).map((t) => t.text).filter(Boolean);
+      const words3DDetails = (sc.tdtTexts || [])
+        .filter((t) => Boolean((t.text || '').trim()))
+        .map((t) => {
+          const timeline: Array<{ frame: number; action: string }> = [];
+          const actionsSet: string[] = [];
+          if (t.actionKeyframes && Object.keys(t.actionKeyframes).length > 0) {
+            Object.entries(t.actionKeyframes)
+              .sort(([fa], [fb]) => Number(fa) - Number(fb))
+              .forEach(([fStr, v]) => {
+                const nm = String(v.action || '').trim();
+                if (!nm) return;
+                if (!actionsSet.includes(nm)) actionsSet.push(nm);
+                timeline.push({ frame: Number(fStr), action: nm });
+              });
+          } else if (t.action) {
+            actionsSet.push(String(t.action));
+            timeline.push({ frame: 0, action: String(t.action) });
+          }
+          const motion = summarizeEntityMotion({
+            keyframes: t.keyframes,
+            actionTimeline: timeline,
+            isWorldMode,
+            baseBgView,
+          });
+          return {
+            text: t.text,
+            actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+            ...(motion.moves ? { moves: true } : {}),
+            ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
+            ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
+            ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
+            ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
+            ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
+            movementSummary: motion.movementSummary,
+            ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
+            ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 10) } : {}),
+          };
+        });
+
+      // Compute high-signal spatial proximity & approach relationships
+      const spatialInteractions: string[] = [];
+      const interpPosAtFrame = (
+        series: Array<{ frame: number; x: number; y: number; z: number }>,
+        f: number
+      ) => {
+        if (f <= series[0].frame) return series[0];
+        if (f >= series[series.length - 1].frame) return series[series.length - 1];
+        for (let i = 0; i < series.length - 1; i++) {
+          if (f >= series[i].frame && f <= series[i + 1].frame) {
+            const span = Math.max(1, series[i + 1].frame - series[i].frame);
+            const t = (f - series[i].frame) / span;
+            return {
+              x: series[i].x + (series[i + 1].x - series[i].x) * t,
+              y: series[i].y + (series[i + 1].y - series[i].y) * t,
+              z: series[i].z + (series[i + 1].z - series[i].z) * t,
+            };
+          }
+        }
+        return series[series.length - 1];
+      };
+
+      const maxPairEntities = Math.min(sceneTrackers.length, 14);
+      for (let i = 0; i < maxPairEntities && spatialInteractions.length < 10; i++) {
+        for (let j = i + 1; j < maxPairEntities && spatialInteractions.length < 10; j++) {
+          const aTr = sceneTrackers[i];
+          const bTr = sceneTrackers[j];
+          const a0 = aTr.series[0];
+          const b0 = bTr.series[0];
+          const a1 = aTr.series[aTr.series.length - 1];
+          const b1 = bTr.series[bTr.series.length - 1];
+          const startDist = Math.hypot(a0.x - b0.x, a0.y - b0.y, a0.z - b0.z);
+          const endDist = Math.hypot(a1.x - b1.x, a1.y - b1.y, a1.z - b1.z);
+
+          let minDist = Math.min(startDist, endDist);
+          let minFrame = startDist <= endDist ? a0.frame : a1.frame;
+          const overlapStart = Math.max(a0.frame, b0.frame);
+          const overlapEnd = Math.min(a1.frame, b1.frame);
+          if (overlapEnd > overlapStart) {
+            const step = Math.max(1, Math.floor((overlapEnd - overlapStart) / 6));
+            for (let f = overlapStart; f <= overlapEnd; f += step) {
+              const pa = interpPosAtFrame(aTr.series, f);
+              const pb = interpPosAtFrame(bTr.series, f);
+              const d = Math.hypot(pa.x - pb.x, pa.y - pb.y, pa.z - pb.z);
+              if (d < minDist) {
+                minDist = d;
+                minFrame = f;
+              }
+            }
+          }
+
+          if (startDist <= 3.2 && endDist <= 3.2) {
+            spatialInteractions.push(`${aTr.label} stays right next to ${bTr.label} (~${roundCoord(endDist)} units apart)`);
+          } else if (startDist > 5.5 && endDist <= 3.6) {
+            spatialInteractions.push(`${aTr.label} & ${bTr.label} converge/meet (from ${roundCoord(startDist)} to ${roundCoord(endDist)} units apart)`);
+          } else if (startDist <= 3.6 && endDist > 5.5) {
+            spatialInteractions.push(`${aTr.label} & ${bTr.label} move apart (from ${roundCoord(startDist)} to ${roundCoord(endDist)} units apart)`);
+          } else if (minDist <= 3.2 && minFrame > overlapStart && minFrame < overlapEnd) {
+            spatialInteractions.push(`${aTr.label} passes near ${bTr.label} around frame ${minFrame} (dist ${roundCoord(minDist)})`);
+          } else if (startDist <= 4.5) {
+            spatialInteractions.push(`${aTr.label} starts near ${bTr.label} (dist ${roundCoord(startDist)})`);
+          }
+        }
+      }
+
       const onscreen2dText = (sc.textBoxes || [])
         .map((tb) => ({
           text: normalize2dTextPreserveLines(tb.text || ''),
@@ -2121,10 +2553,18 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         sceneName: sc.sceneName || `Scene ${sIdx + 1}`,
         durationSeconds: Number((Math.max(1, sc.totalFrames) / 6).toFixed(1)),
         transition: sc.transition,
+        coordSystem: stageAligned
+          ? 'camera-relative stage (x: -left/+right, y: height above ground, z: -background/+foreground)'
+          : '3DMM world coordinates',
         cameraCutsCount: sc.cameraCuts?.length || 1,
+        ...(sc.cameraCuts && sc.cameraCuts.length > 0
+          ? { cameraCuts: sc.cameraCuts.slice(0, 16).map((c) => ({ frame: c.frame, viewIndex: c.icam })) }
+          : {}),
         actors,
         props,
         words3D,
+        ...(words3DDetails.length > 0 ? { words3DDetails } : {}),
+        ...(spatialInteractions.length > 0 ? { spatialInteractions } : {}),
         captionsAndCredits,
         ...(onscreen2dText.length > 0 ? { onscreen2dText } : {}),
         soundsAndMusic,
@@ -2136,6 +2576,26 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
 export async function generatePlotForMovie(movie: Movie): Promise<string> {
   if (!movie.scenes || movie.scenes.length === 0) {
     throw new Error('Add at least one scene before generating a plot.');
+  }
+  // Ensure camera view basis is warm for imported world-space .3MM scenes so stage positions (left/right/depth/height) resolve accurately
+  if (typeof window !== 'undefined') {
+    const viewKeys = new Map<string, { bkgdCno: number; icam: number }>();
+    for (const sc of movie.scenes) {
+      if (sc.coordMode === 'world') {
+        const icam = sc.cameraCuts?.[0]?.icam ?? sc.icam ?? 0;
+        if (!getCachedBackgroundView(sc.bkgdCno, icam)) {
+          viewKeys.set(`${sc.bkgdCno}:${icam}`, { bkgdCno: sc.bkgdCno, icam });
+        }
+      }
+    }
+    if (viewKeys.size > 0) {
+      await Promise.race([
+        Promise.allSettled(
+          Array.from(viewKeys.values()).map((v) => loadBackgroundView(v.bkgdCno, v.icam))
+        ),
+        new Promise((r) => setTimeout(r, 2500)),
+      ]);
+    }
   }
   const movieDigest = buildMoviePlotDigest(movie);
 
@@ -2230,6 +2690,76 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
   throw lastErr instanceof Error ? lastErr : new Error('Failed to generate plot.');
 }
 
+interface OnlineAudioApiItem {
+  id: string;
+  name: string;
+  category: 'music' | 'sfx';
+  isMidi: boolean;
+  mimeType: string;
+  dataUrl: string;
+  sourceUrl: string;
+  sourceName: string;
+}
+
+const VOICE_LIKE_CUE_NAME_RE =
+  /\b(voice|voices|vocal|speech|spoken|talk|talking|dialogue|dialog|narrat\w*|say|says|whisper|monologue)\b/i;
+
+async function fetchOnlineAudioCandidates(params: {
+  prompt: string;
+  midiQueries?: string[];
+  sfxQueries?: string[];
+  maxMidis?: number;
+  maxSfx?: number;
+  cnoOffset?: number;
+}): Promise<CatalogSoundItem[]> {
+  if (typeof fetch !== 'function') return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9500);
+  try {
+    const res = await fetch('/api/ai/find-online-audio', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: params.prompt,
+        ...(params.midiQueries?.length ? { midiQueries: params.midiQueries } : {}),
+        ...(params.sfxQueries?.length ? { sfxQueries: params.sfxQueries } : {}),
+        maxMidis: params.maxMidis ?? 4,
+        maxSfx: params.maxSfx ?? 5,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const ct = res.headers.get('content-type') || '';
+    if (!/application\/json/i.test(ct)) return [];
+    const payload = (await res.json().catch(() => ({}))) as { items?: OnlineAudioApiItem[] };
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const cnoBase = params.cnoOffset ?? 990000;
+    const out: CatalogSoundItem[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.dataUrl || !it.name) continue;
+      // Strictly exclude any voice/speech items—only music (MIDI) & non-voice SFX
+      if (it.category !== 'music' && it.category !== 'sfx') continue;
+      if (VOICE_LIKE_CUE_NAME_RE.test(it.name)) continue;
+      out.push({
+        cno: cnoBase + i,
+        msndCno: -1,
+        name: it.name,
+        category: it.category,
+        isMidi: Boolean(it.isMidi && it.category === 'music'),
+        onlineDataUrl: it.dataUrl,
+        onlineUrl: it.sourceUrl,
+        sourceLabel: it.isMidi ? 'Online MIDI' : 'Online SFX',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function generateAiMovie(options: {
   prompt: string;
   catalog: ThreeDmmCatalog;
@@ -2241,7 +2771,24 @@ export async function generateAiMovie(options: {
     throw new Error('3D Movie Maker catalog is still loading. Please wait a moment and try again.');
   }
 
-  const pickedSounds = pickCuratedSounds(prompt, soundCatalog);
+  const onlineSoundItems = await fetchOnlineAudioCandidates({
+    prompt,
+    maxMidis: 4,
+    maxSfx: 5,
+    cnoOffset: 990000,
+  });
+
+  const basePickedSounds = pickCuratedSounds(prompt, soundCatalog);
+  const pickedSounds: CatalogSoundItem[] = [];
+  const seenPickedNames = new Set<string>();
+  for (const s of [...onlineSoundItems, ...basePickedSounds]) {
+    const k = `${s.category}:${s.name.trim().toLowerCase()}`;
+    if (seenPickedNames.has(k)) continue;
+    seenPickedNames.add(k);
+    pickedSounds.push(s);
+  }
+  const effectiveSoundCatalog: CatalogSoundItem[] = [...onlineSoundItems, ...soundCatalog];
+
   const specialPropActions: Record<string, string[]> = {};
   for (const p of catalog.props) {
     if (/rocket/i.test(p.name)) specialPropActions[p.name] = ['Fly'];
@@ -2276,7 +2823,7 @@ export async function generateAiMovie(options: {
   const rawScenes = plan.scenes || [];
   upgradeLazyCubeProps(rawScenes, catalog.props);
   diversifyAiMovieBlocking(rawScenes, prompt);
-  refineTrained3dmmChoreography(rawScenes, prompt, catalog.scenes, soundCatalog);
+  refineTrained3dmmChoreography(rawScenes, prompt, catalog.scenes, effectiveSoundCatalog);
 
   // Intercept any ttsVoices lines that already exist in SOUND.3TH SVTH or .3MM sample movies so real recorded voices play instead of TTS!
   for (const sp of rawScenes) {
@@ -2284,7 +2831,7 @@ export async function generateAiMovie(options: {
     const keptTts: NonNullable<typeof sp.ttsVoices> = [];
     const audioList = (sp.audioCues = sp.audioCues || []);
     for (const vp of sp.ttsVoices) {
-      const existingMatch = findMatchingExistingVoice(vp.text || '', soundCatalog);
+      const existingMatch = findMatchingExistingVoice(vp.text || '', effectiveSoundCatalog);
       if (existingMatch) {
         const f = Math.round(clamp(vp.frame ?? 0, 0, Math.max(12, sp.durationFrames || 54)));
         if (!audioList.some((ac) => ac.frame === f && ac.soundName.toLowerCase() === existingMatch.name.toLowerCase())) {
@@ -2297,27 +2844,112 @@ export async function generateAiMovie(options: {
     sp.ttsVoices = keptTts;
   }
 
-  // Ensure every generated movie actively incorporates real MIDIs & SFX/voices from other .3MM movies (without repeating 1 MIDI everywhere)
-  const midiPool = pickedSounds.filter(
-    (s) => s.category === 'music' && Boolean(SAMPLE_MOVIE_AUDIO_SOURCES[s.name.trim().toLowerCase()] || s.midiFileUrl)
-  );
+  // If Gemini referenced extra unmatched non-voice SFX or MIDI names, try fulfilling them online
+  const unmatchedCueMap = new Map<string, { name: string; likelyMidi: boolean }>();
+  for (const sp of rawScenes) {
+    for (const ac of sp.audioCues || []) {
+      const raw = (ac.soundName || '').trim();
+      const low = raw.toLowerCase();
+      if (!low || VOICE_LIKE_CUE_NAME_RE.test(low)) continue;
+      const alreadyKnown =
+        pickedSounds.some((s) => s.name.toLowerCase() === low) ||
+        effectiveSoundCatalog.some(
+          (s) =>
+            s.name.toLowerCase() === low ||
+            s.name.toLowerCase().includes(low) ||
+            low.includes(s.name.toLowerCase())
+        );
+      if (!alreadyKnown && !unmatchedCueMap.has(low)) {
+        unmatchedCueMap.set(low, {
+          name: raw,
+          likelyMidi: Boolean(ac.loop) || /\b(midi|music|theme|song|score|bgm|tune)\b/i.test(low),
+        });
+      }
+    }
+  }
+  const extraRequestedOnlineMap = new Map<string, CatalogSoundItem>();
+  if (unmatchedCueMap.size > 0) {
+    const extraMidiQ = Array.from(unmatchedCueMap.values())
+      .filter((x) => x.likelyMidi)
+      .map((x) => x.name.replace(/\b(midi|music|theme|online)\b/gi, '').trim() || x.name)
+      .slice(0, 2);
+    const extraSfxQ = Array.from(unmatchedCueMap.values())
+      .filter((x) => !x.likelyMidi)
+      .map((x) => x.name.replace(/\b(sfx|sound|effect|online)\b/gi, '').trim() || x.name)
+      .slice(0, 3);
+    if (extraMidiQ.length > 0 || extraSfxQ.length > 0) {
+      const extraFetched = await fetchOnlineAudioCandidates({
+        prompt,
+        midiQueries: extraMidiQ,
+        sfxQueries: extraSfxQ,
+        maxMidis: extraMidiQ.length > 0 ? 2 : 1,
+        maxSfx: extraSfxQ.length > 0 ? 3 : 1,
+        cnoOffset: 995000,
+      });
+      for (const item of extraFetched) {
+        onlineSoundItems.push(item);
+        effectiveSoundCatalog.unshift(item);
+        pickedSounds.unshift(item);
+        const targetList = Array.from(unmatchedCueMap.values()).filter(
+          (u) => u.likelyMidi === item.isMidi
+        );
+        for (const u of targetList) {
+          if (!extraRequestedOnlineMap.has(u.name.toLowerCase())) {
+            extraRequestedOnlineMap.set(u.name.toLowerCase(), item);
+          }
+        }
+      }
+    }
+  }
+
+  // Ensure generated movies actively incorporate discovered online MIDIs & SFX alongside .3MM/stock MIDIs & SFX
+  const onlineMidiPool = onlineSoundItems.filter((s) => s.category === 'music');
+  const onlineSfxPool = onlineSoundItems.filter((s) => s.category === 'sfx');
+  const midiPool = [
+    ...onlineMidiPool,
+    ...pickedSounds.filter(
+      (s) =>
+        s.category === 'music' &&
+        !s.onlineDataUrl &&
+        Boolean(SAMPLE_MOVIE_AUDIO_SOURCES[s.name.trim().toLowerCase()] || s.midiFileUrl)
+    ),
+  ];
   const fallbackMidiPool = midiPool.length > 0 ? midiPool : pickedSounds.filter((s) => s.category === 'music');
-  const sfxCustomPool = pickedSounds.filter((s) => s.category === 'sfx' && Boolean(s.sampleFile || SAMPLE_MOVIE_AUDIO_SOURCES[s.name.trim().toLowerCase()]));
+  const sfxCustomPool = [
+    ...onlineSfxPool,
+    ...pickedSounds.filter(
+      (s) =>
+        s.category === 'sfx' &&
+        !s.onlineDataUrl &&
+        Boolean(s.sampleFile || SAMPLE_MOVIE_AUDIO_SOURCES[s.name.trim().toLowerCase()])
+    ),
+  ];
 
   let customMovieSfxUsed = 0;
+  let onlineMidiUsed = 0;
+  let onlineSfxUsed = 0;
   let lastSceneMidiName = '';
   for (let sIdx = 0; sIdx < rawScenes.length; sIdx++) {
     const sp = rawScenes[sIdx];
     const audioList = (sp.audioCues = sp.audioCues || []);
     const midiCues = audioList.filter((ac) => {
       const low = (ac.soundName || '').trim().toLowerCase();
-      return soundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
+      return (
+        effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low) ||
+        Boolean(extraRequestedOnlineMap.get(low)?.isMidi)
+      );
     });
     for (const ac of audioList) {
       const low = (ac.soundName || '').trim().toLowerCase();
-      const hit = soundCatalog.find((s) => s.name.toLowerCase() === low);
-      if (hit && hit.category !== 'music' && (hit.sampleFile || SAMPLE_MOVIE_AUDIO_SOURCES[low])) {
-        customMovieSfxUsed++;
+      const hit =
+        extraRequestedOnlineMap.get(low) ||
+        effectiveSoundCatalog.find((s) => s.name.toLowerCase() === low);
+      if (hit) {
+        if (hit.onlineDataUrl && hit.category === 'music') onlineMidiUsed++;
+        if (hit.onlineDataUrl && hit.category === 'sfx') onlineSfxUsed++;
+        if (hit.category !== 'music' && (hit.sampleFile || SAMPLE_MOVIE_AUDIO_SOURCES[low] || hit.onlineDataUrl)) {
+          customMovieSfxUsed++;
+        }
       }
     }
 
@@ -2330,6 +2962,7 @@ export async function generateAiMovie(options: {
       if (chosenMidi) {
         audioList.push({ frame: 0, soundName: chosenMidi.name, loop: true });
         lastSceneMidiName = chosenMidi.name.toLowerCase();
+        if (chosenMidi.onlineDataUrl) onlineMidiUsed++;
       }
     } else if (midiCues.length > 0) {
       const firstMidi = midiCues[0].soundName.trim().toLowerCase();
@@ -2339,6 +2972,7 @@ export async function generateAiMovie(options: {
         if (alt) {
           midiCues[0].soundName = alt.name;
           lastSceneMidiName = alt.name.toLowerCase();
+          if (alt.onlineDataUrl) onlineMidiUsed++;
         }
       } else {
         lastSceneMidiName = firstMidi;
@@ -2346,8 +2980,42 @@ export async function generateAiMovie(options: {
     }
   }
 
-  // If the AI produced zero SFX from other .3MM movies across the scenes, place fitting .3MM SFX on action scenes
-  if (customMovieSfxUsed === 0 && sfxCustomPool.length > 0) {
+  // If online MIDIs were found but Gemini only picked local MIDIs, upgrade 1-2 feature scene MIDIs seamlessly
+  if (onlineMidiUsed === 0 && onlineMidiPool.length > 0 && rawScenes.length > 0) {
+    const candidateIndices = rawScenes.length > 2 ? [1, Math.min(rawScenes.length - 1, 3)] : [0];
+    candidateIndices.forEach((scIdx, k) => {
+      const sp = rawScenes[scIdx];
+      const audioList = (sp.audioCues = sp.audioCues || []);
+      const existingMidiIdx = audioList.findIndex((ac) => {
+        const low = (ac.soundName || '').trim().toLowerCase();
+        return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
+      });
+      const onlineMidi = onlineMidiPool[k % onlineMidiPool.length];
+      if (onlineMidi) {
+        if (existingMidiIdx >= 0) {
+          audioList[existingMidiIdx].soundName = onlineMidi.name;
+        } else {
+          audioList.push({ frame: 0, soundName: onlineMidi.name, loop: true });
+        }
+      }
+    });
+  }
+
+  // Place discovered online SFX (or custom .3MM SFX) onto action scenes when missing
+  if (onlineSfxUsed === 0 && onlineSfxPool.length > 0 && rawScenes.length > 0) {
+    const targetScenes =
+      rawScenes.length > 2 ? rawScenes.slice(1, rawScenes.length) : rawScenes;
+    targetScenes.slice(0, Math.min(3, onlineSfxPool.length)).forEach((sp, idx) => {
+      const audioList = (sp.audioCues = sp.audioCues || []);
+      const dur = Math.max(18, sp.durationFrames || 48);
+      const beatFrame = Math.min(dur - 2, Math.max(4, Math.round(dur * 0.4)));
+      const sfx = onlineSfxPool[idx % onlineSfxPool.length];
+      if (sfx) {
+        audioList.push({ frame: beatFrame, soundName: sfx.name, loop: false });
+        customMovieSfxUsed++;
+      }
+    });
+  } else if (customMovieSfxUsed === 0 && sfxCustomPool.length > 0) {
     const targetScenes = rawScenes.slice(1, Math.max(2, rawScenes.length - 1));
     targetScenes.slice(0, 3).forEach((sp, idx) => {
       const audioList = (sp.audioCues = sp.audioCues || []);
@@ -2360,7 +3028,7 @@ export async function generateAiMovie(options: {
     });
   }
 
-  // Parallel pre-hydration of TDT swatches, unique TMPLS.3CN templates, and all matched sounds (SNDS, .3MM custom)
+  // Parallel pre-hydration of TDT swatches, unique TMPLS.3CN templates, and all matched sounds (Online, SNDS, .3MM custom)
   const matchedActorsMap = new Map<string, CatalogActorItem>();
   const matchedPropsMap = new Map<string, CatalogPropItem>();
   const neededTmpls = new Set<number>();
@@ -2382,9 +3050,10 @@ export async function generateAiMovie(options: {
       const cleanName = (ac.soundName || '').trim().toLowerCase();
       if (!cleanName || matchedSoundsByName.has(cleanName)) continue;
       const match =
+        extraRequestedOnlineMap.get(cleanName) ||
         pickedSounds.find((s) => s.name.toLowerCase() === cleanName) ||
-        soundCatalog.find((s) => s.name.toLowerCase() === cleanName) ||
-        soundCatalog.find(
+        effectiveSoundCatalog.find((s) => s.name.toLowerCase() === cleanName) ||
+        effectiveSoundCatalog.find(
           (s) => s.name.toLowerCase().includes(cleanName) || cleanName.includes(s.name.toLowerCase())
         );
       if (match) {
@@ -2531,6 +3200,29 @@ export async function generateAiMovie(options: {
     loadTemplatesBatch(),
     ...Array.from(neededSoundItems.values()).map(async (item) => {
       try {
+        if (item.onlineDataUrl) {
+          if (item.isMidi) {
+            soundCache.set(item.cno, {
+              audioData: '',
+              midiData: item.onlineDataUrl,
+              isMidi: true,
+              isCustomAudio: true,
+            });
+          } else {
+            let formattedWav = item.onlineDataUrl;
+            try {
+              formattedWav = await sound3DMM.formatAudioDataUrlTo3dmmWav(item.onlineDataUrl, 12.0);
+            } catch {
+              // Keep original decoded container DataURL if browser offline decode failed
+            }
+            soundCache.set(item.cno, {
+              audioData: formattedWav,
+              isMidi: false,
+              isCustomAudio: true,
+            });
+          }
+          return;
+        }
         const extracted = await sound3DMM.extractSoundItemCueData(item);
         if (extracted) soundCache.set(item.cno, extracted);
       } catch {
@@ -3015,10 +3707,15 @@ export async function generateAiMovie(options: {
         audioData: extracted.audioData || '',
         midiData: extracted.midiData,
         isMidi: match.isMidi || extracted.isMidi,
-        isCustomAudio: Boolean(extracted.isCustomAudio || match.midiFileUrl || match.sampleFile),
+        isCustomAudio: Boolean(
+          extracted.isCustomAudio || match.midiFileUrl || match.sampleFile || match.onlineDataUrl
+        ),
+        category: match.category,
         loop: ac.loop ?? match.isMidi,
         ...(waitSpeech ? { waitForFinish: true } : {}),
-        ...(match.msndCno >= 0 && !match.sampleFile ? { msndCno: match.msndCno } : {}),
+        ...(match.msndCno >= 0 && !match.sampleFile && !match.onlineDataUrl
+          ? { msndCno: match.msndCno }
+          : {}),
       });
     }
 
@@ -3046,6 +3743,7 @@ export async function generateAiMovie(options: {
         frame: f,
         filename: `${speakerTag}${text.slice(0, 28)}`,
         audioData: synth.audioData,
+        category: 'speech',
         isCustomAudio: true,
         waitForFinish: vp.waitForFinish !== false,
         ttsVoice: synth.voice,

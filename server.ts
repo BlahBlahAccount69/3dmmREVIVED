@@ -19,6 +19,10 @@ import {
   selectFullTrainedCorpusContext,
   type TrainingCorpus,
 } from './src/services/trainedCorpusFormatter.ts';
+import {
+  findOnlineAudioForMovie,
+  type OnlineAudioSearchRequest,
+} from './server/onlineAudioFinder.ts';
 
 dotenv.config();
 
@@ -558,6 +562,38 @@ async function startServer() {
       redditCookie: body.redditCookie,
     });
     res.json(result);
+  });
+
+  app.options(['/api/ai/find-online-audio', '/api/ai/find-online-audio/'], (_req, res) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    res.sendStatus(204);
+  });
+
+  app.post(['/api/ai/find-online-audio', '/api/ai/find-online-audio/'], async (req, res) => {
+    const body = (req.body || {}) as Partial<OnlineAudioSearchRequest>;
+    const prompt = String(body.prompt || '').slice(0, 500);
+    const midiQueries = Array.isArray(body.midiQueries)
+      ? body.midiQueries.map((s) => String(s || '')).slice(0, 4)
+      : undefined;
+    const sfxQueries = Array.isArray(body.sfxQueries)
+      ? body.sfxQueries.map((s) => String(s || '')).slice(0, 6)
+      : undefined;
+    const maxMidis = typeof body.maxMidis === 'number' ? body.maxMidis : 4;
+    const maxSfx = typeof body.maxSfx === 'number' ? body.maxSfx : 5;
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim() || readDotEnvGeminiKey();
+    const geminiClient = apiKey ? createGeminiClient(apiKey) : null;
+
+    try {
+      const items = await findOnlineAudioForMovie(
+        { prompt, midiQueries, sfxQueries, maxMidis, maxSfx },
+        geminiClient
+      );
+      res.json({ items });
+    } catch (err: unknown) {
+      console.warn('Online audio search failed:', err);
+      res.json({ items: [] });
+    }
   });
 
   app.post(['/api/ai/generate-movie', '/api/ai/generate-movie/'], async (req, res) => {
