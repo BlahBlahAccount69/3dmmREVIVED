@@ -846,13 +846,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const actorsGroupRef = useRef<THREE.Group>(new THREE.Group());
   const propsGroupRef = useRef<THREE.Group>(new THREE.Group());
   const tdtContainerRef = useRef<THREE.Group>(new THREE.Group());
-  const trailDotsGroupRef = useRef<THREE.Group>(new THREE.Group());
   const shadowPlaneRef = useRef<THREE.Mesh | null>(null);
   const yellowOutlineBoxRef = useRef<THREE.LineSegments | null>(null);
-
-  const sharedDotGeoRef = useRef<THREE.CylinderGeometry | null>(null);
-  const sharedDotMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
-  const sharedCurDotMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
 
   // Live pointer drag + 6 FPS recording refs (live world coordinates converted on commit)
   const isDraggingRef = useRef(false);
@@ -1211,17 +1206,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(actorsGroupRef.current);
     scene.add(propsGroupRef.current);
     scene.add(tdtContainerRef.current);
-    scene.add(trailDotsGroupRef.current);
-
-    sharedDotGeoRef.current = new THREE.CylinderGeometry(0.42, 0.42, 0.14, 12);
-    sharedDotMatRef.current = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      flatShading: false,
-    });
-    sharedCurDotMatRef.current = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      flatShading: false,
-    });
 
     // Yellow wireframe rectangle outline shown strictly while dragging.
     // Depth-tested after actors/props so rear edges blocked by the object are partial (no Necker cube illusion).
@@ -1294,9 +1278,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       clearTimeout(frameId);
       ro.disconnect();
       window.removeEventListener('resize', handleResize);
-      sharedDotGeoRef.current?.dispose();
-      sharedDotMatRef.current?.dispose();
-      sharedCurDotMatRef.current?.dispose();
       depthGeo.dispose();
       depthMat.dispose();
       floorShadowGeo.dispose();
@@ -1936,42 +1917,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         : (renderFrame ?? currentFrame);
     applyStageAtFrameRef.current(evalFrame);
   }, [currentFrame, renderFrame, isPlaying, enableInterpolation, sceneIndex, sceneData, syncVersion]);
-
-  // Update trail dots around selected actor/prop/3D text only on integer frame / selection / keyframe changes
-  useEffect(() => {
-    const bgView = bgViewRef.current;
-    const trailGroup = trailDotsGroupRef.current;
-    while (trailGroup.children.length > 0) {
-      trailGroup.remove(trailGroup.children[0]);
-    }
-
-    if (
-      selectedEntityId &&
-      sharedDotGeoRef.current &&
-      sharedDotMatRef.current &&
-      sharedCurDotMatRef.current
-    ) {
-      const selActor = sceneData.actors.find((a) => a.id === selectedEntityId);
-      const selProp = sceneData.props.find((p) => p.id === selectedEntityId);
-      const selTdt = (sceneData.tdtTexts || []).find((t) => t.id === selectedEntityId);
-      const kfs = selActor?.keyframes || selProp?.keyframes || selTdt?.keyframes;
-      if (kfs) {
-        const sortedEntries = Object.entries(kfs).sort(([a], [b]) => Number(a) - Number(b));
-        const step = sortedEntries.length > 45 ? 2 : 1;
-        for (let idx = 0; idx < sortedEntries.length; idx += step) {
-          const [fStr, kf] = sortedEntries[idx];
-          const f = Number(fStr);
-          const dot = new THREE.Mesh(
-            sharedDotGeoRef.current!,
-            f === currentFrame ? sharedCurDotMatRef.current! : sharedDotMatRef.current!
-          );
-          storageToWorld(sceneData, bgView, kf, _worldPosTmp);
-          dot.position.set(_worldPosTmp.x, _worldPosTmp.y + 0.15, _worldPosTmp.z);
-          trailGroup.add(dot);
-        }
-      }
-    }
-  }, [currentFrame, sceneData, selectedEntityId, syncVersion]);
 
   // Pointer Down: pick actor/prop (3D mesh raycast + mobile touch proximity) & show yellow outline rectangle
   const handlePointerDown = (e: React.PointerEvent) => {
