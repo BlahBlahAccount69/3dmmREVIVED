@@ -34,6 +34,9 @@ import {
   extractRequestedActorCount,
   extractRequestedSceneCount,
   MODEL_FALLBACK_CHAIN,
+  type MoviePlotDigest,
+  PLOT_GENERATOR_SYSTEM_INSTRUCTION,
+  PLOT_RESPONSE_SCHEMA,
 } from './aiTrainingContext';
 import { selectFullTrainedCorpusContext, type TrainingCorpus } from './trainedCorpusFormatter';
 import { getArchive } from './chunkyParser';
@@ -1940,6 +1943,180 @@ async function requestAiMoviePlan(
   return requestDirectGeminiFallback(prompt, catalogSummary, trimmedDirector);
 }
 
+export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
+  return {
+    title: movie.title || 'Untitled Movie',
+    sceneCount: movie.scenes.length,
+    scenes: movie.scenes.map((sc, sIdx) => {
+      const actors = sc.actors.map((a) => {
+        const actionsSet: string[] = [];
+        if (a.actionKeyframes && Object.keys(a.actionKeyframes).length > 0) {
+          Object.entries(a.actionKeyframes)
+            .sort(([fa], [fb]) => Number(fa) - Number(fb))
+            .forEach(([, v]) => {
+              const nm = (v.actionName || '').trim();
+              if (nm && !actionsSet.includes(nm)) actionsSet.push(nm);
+            });
+        } else if (a.actionName) {
+          actionsSet.push(a.actionName);
+        }
+        const kfs = Object.entries(a.keyframes || {})
+          .sort(([fa], [fb]) => Number(fa) - Number(fb))
+          .map(([, v]) => v);
+        const firstKf = kfs[0];
+        const lastKf = kfs[kfs.length - 1];
+        const moves =
+          Boolean(firstKf && lastKf) &&
+          Math.hypot(lastKf.x - firstKf.x, lastKf.y - firstKf.y, lastKf.z - firstKf.z) > 0.75;
+        return {
+          name: a.name,
+          actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+          ...(moves ? { moves: true } : {}),
+          ...(kfs[0]?.visible === false ? { appearsMidScene: true } : {}),
+          ...(kfs.some((k, idx) => idx > 0 && k.visible === false) ? { disappearsMidScene: true } : {}),
+        };
+      });
+
+      const props = sc.props.map((p) => {
+        const actionsSet: string[] = [];
+        if (p.actionKeyframes && Object.keys(p.actionKeyframes).length > 0) {
+          Object.entries(p.actionKeyframes)
+            .sort(([fa], [fb]) => Number(fa) - Number(fb))
+            .forEach(([, v]) => {
+              const nm = (v.action || '').trim();
+              if (nm && !actionsSet.includes(nm)) actionsSet.push(nm);
+            });
+        } else if (p.action) {
+          actionsSet.push(p.action);
+        }
+        return {
+          name: p.name,
+          actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+        };
+      });
+
+      const words3D = (sc.tdtTexts || []).map((t) => t.text).filter(Boolean);
+      const captionsAndCredits = (sc.textBoxes || [])
+        .map((tb) => tb.text.replace(/\s+/g, ' ').trim().slice(0, 220))
+        .filter(Boolean);
+      const soundsAndMusic = sc.audios
+        .filter((aud) => !aud.isStopper)
+        .map((aud) => aud.filename)
+        .filter(Boolean);
+
+      return {
+        sceneNumber: sIdx + 1,
+        sceneName: sc.sceneName || `Scene ${sIdx + 1}`,
+        durationSeconds: Number((Math.max(1, sc.totalFrames) / 6).toFixed(1)),
+        transition: sc.transition,
+        cameraCutsCount: sc.cameraCuts?.length || 1,
+        actors,
+        props,
+        words3D,
+        captionsAndCredits,
+        soundsAndMusic,
+      };
+    }),
+  };
+}
+
+export async function generatePlotForMovie(movie: Movie): Promise<string> {
+  if (!movie.scenes || movie.scenes.length === 0) {
+    throw new Error('Add at least one scene before generating a plot.');
+  }
+  const movieDigest = buildMoviePlotDigest(movie);
+
+  let serverStatus = 0;
+  let serverErrorMessage = '';
+  try {
+    const res = await fetch('/api/ai/add-plot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ movieDigest }),
+    });
+    serverStatus = res.status;
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = /application\/json/i.test(contentType);
+    const payload = isJson
+      ? ((await res.json().catch(() => ({}))) as { plot?: string; error?: string })
+      : {};
+    if (res.ok && payload.plot && payload.plot.trim()) {
+      return payload.plot.trim();
+    }
+    const isStaticEndpointMissing =
+      res.status === 404 || res.status === 405 || res.status === 501 || !isJson;
+    if (!isStaticEndpointMissing && payload.error) {
+      serverErrorMessage = payload.error;
+    } else if (!isStaticEndpointMissing && res.ok === false) {
+      serverErrorMessage = `AI Plot server request failed (${res.status}).`;
+    }
+  } catch (err) {
+    if (serverStatus && serverStatus !== 404 && serverStatus !== 405) {
+      throw err;
+    }
+  }
+
+  if (serverErrorMessage) {
+    throw new Error(serverErrorMessage);
+  }
+
+  // Static fallback if deployed without Express server
+  const apiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('AI Plot endpoint unavailable and no GEMINI_API_KEY is configured.');
+  }
+  const userMessage = JSON.stringify({
+    instruction:
+      'Write a clear, cohesive plot summary for this exact 3D Movie Maker movie so the viewer watching it understands what happens from start to finish.',
+    movie: movieDigest,
+  });
+  let lastErr: unknown;
+  for (const entry of MODEL_FALLBACK_CHAIN) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        entry.model
+      )}:generateContent`;
+      const generationConfig: Record<string, unknown> = {
+        responseMimeType: 'application/json',
+        responseSchema: PLOT_RESPONSE_SCHEMA,
+        maxOutputTokens: 2048,
+      };
+      if (entry.thinkingLevel) {
+        generationConfig.thinkingConfig = { thinkingLevel: entry.thinkingLevel };
+      }
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: PLOT_GENERATOR_SYSTEM_INSTRUCTION }] },
+          contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+          generationConfig,
+        }),
+      });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        error?: { message?: string };
+      };
+      if (!resp.ok) {
+        throw new Error(payload?.error?.message || `Gemini API HTTP ${resp.status}`);
+      }
+      const text = (payload.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
+      const parsed = JSON.parse(text) as { plot?: string };
+      const cleanPlot = (parsed?.plot || '').trim();
+      if (cleanPlot) return cleanPlot;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to generate plot.');
+}
+
 export async function generateAiMovie(options: {
   prompt: string;
   catalog: ThreeDmmCatalog;
@@ -2218,11 +2395,6 @@ export async function generateAiMovie(options: {
   };
 
   const loadTemplatesBatch = async () => {
-    if (neededTmpls.size >= 2) {
-      await getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), false)
-        .then((f) => f.ensureFullBuffer())
-        .catch(() => {});
-    }
     await Promise.all(
       Array.from(neededTmpls).map(async (tmplCno) => {
         for (let attempt = 0; attempt < 3; attempt++) {

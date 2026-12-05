@@ -28,7 +28,7 @@ import {
 import { loadOfficial3mmMovie, OFFICIAL_SAMPLE_MOVIES } from './services/movie3mmParser';
 import { exportMovieTo3mmBytes } from './services/movie3mmWriter';
 import { CatalogSoundItem, sound3DMM } from './services/soundLibrary';
-import { generateAiMovie } from './services/aiMovieGenerator';
+import { generateAiMovie, generatePlotForMovie } from './services/aiMovieGenerator';
 import {
   loadWatchedMovieFromStorage,
   saveWatchedMovieToStorage,
@@ -98,6 +98,7 @@ export default function App() {
   const [aiPrompt, setAiPrompt] = useState('');
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [isGeneratingPlot, setIsGeneratingPlot] = useState(false);
   const [showPlotBanner, setShowPlotBanner] = useState(true);
   const [soundCatalog, setSoundCatalog] = useState<CatalogSoundItem[]>([]);
   const [isSaving, setIsSaving] = useState(false);
@@ -191,13 +192,13 @@ export default function App() {
       .then((cat) => {
         setCatalog(cat);
         setStatusMessage(
-          `Loaded ${cat.actors.length} Actors, ${cat.props.length} Props, ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views) — Preloading assets...`
+          `Loaded ${cat.actors.length} Actors, ${cat.props.length} Props, ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views).`
         );
         void preloadThreeDmmAssets(cat).then(() => {
           setStatusMessage(
             restoredWatchedMovie
               ? `Restored watched movie "${movieRef.current.title}" (${movieRef.current.scenes.length} scene${movieRef.current.scenes.length === 1 ? '' : 's'}) — Ready.`
-              : `Ready — Preloaded ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views), ${cat.actors.length} Actors & ${cat.props.length} Props.`
+              : `Ready — ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views), ${cat.actors.length} Actors & ${cat.props.length} Props.`
           );
         });
       })
@@ -1851,6 +1852,25 @@ export default function App() {
     }
   };
 
+  const handleAddPlot = async () => {
+    if (isGeneratingPlot || !hasScene || movie.plot) return;
+    setIsGeneratingPlot(true);
+    setStatusMessage(`Asking Gemini AI to write a cohesive plot for "${movie.title}"...`);
+    try {
+      const generatedPlot = await generatePlotForMovie(movie);
+      setMovie((prev) => ({ ...prev, plot: generatedPlot }));
+      setShowPlotBanner(true);
+      void sound3DMM.playUiWav('FNEW.WAV');
+      setStatusMessage(`Added AI plot for "${movie.title}".`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to generate plot with AI.';
+      void sound3DMM.playUiWav('ALERT2.WAV');
+      setStatusMessage(`Add Plot failed: ${msg}`);
+    } finally {
+      setIsGeneratingPlot(false);
+    }
+  };
+
   const totalSceneObjects = currentScene
     ? currentScene.actors.length +
       currentScene.props.length +
@@ -1930,7 +1950,7 @@ export default function App() {
             <span>AI Make Movie</span>
           </button>
 
-          {movie.plot && (
+          {movie.plot ? (
             <button
               onClick={() => setShowPlotBanner((prev) => !prev)}
               title="Show or hide the movie plot summary"
@@ -1940,6 +1960,16 @@ export default function App() {
             >
               <BookOpen size={13} />
               <span>Plot</span>
+            </button>
+          ) : (
+            <button
+              onClick={() => void handleAddPlot()}
+              disabled={!hasScene || isGeneratingPlot}
+              title="Ask AI to write a cohesive plot for the movie you are currently watching"
+              className="studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 text-amber-200 disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <BookOpen size={13} />
+              <span>{isGeneratingPlot ? 'Writing Plot...' : 'Add Plot'}</span>
             </button>
           )}
 

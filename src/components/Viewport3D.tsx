@@ -18,6 +18,7 @@ import {
   applyRigColorOverride,
   applyTdtActionTransform,
   buildTdtTextGroup,
+  ensureTemplateCostumes,
   instantiateTemplateRig,
   loadAction,
   loadBackgroundView,
@@ -28,7 +29,6 @@ import {
   TemplateRig,
 } from '../services/threeDmmEngine';
 import { sound3DMM } from '../services/soundLibrary';
-import { getArchive } from '../services/chunkyParser';
 import { assetUrl } from '../utils/assetUrl';
 
 async function withRetry<T>(
@@ -1440,13 +1440,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     });
 
     (async () => {
-      if (sceneData.actors.length + sceneData.props.length >= 2) {
-        await getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), false)
-          .then((f) => f.ensureFullBuffer())
-          .catch(() => {});
-      }
-      if (cancelled) return;
-
       await Promise.all(
         sceneData.actors.map(async (actor) => {
           try {
@@ -1464,6 +1457,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             if (!rig) {
               const tmpl = await withRetry(() => loadTemplate(actor.tmplCno), () => cancelled);
               if (cancelled) return;
+              if (actor.costumeCmids && actor.costumeCmids.length > 0) {
+                await ensureTemplateCostumes(tmpl, actor.costumeCmids).catch(() => {});
+                if (cancelled) return;
+              }
               rig = instantiateTemplateRig(tmpl, actor.costumeCmids, actor.costumeMtrls);
               rig.root.userData = {
                 id: actor.id,
@@ -1477,6 +1474,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               existing.set(actor.id, rig);
               if (!cancelled) setSyncVersion((v) => v + 1);
             } else if (rig.root.userData.appliedCostumeKey !== costumeKey) {
+              if (actor.costumeCmids && actor.costumeCmids.length > 0) {
+                await ensureTemplateCostumes(rig.template, actor.costumeCmids).catch(() => {});
+                if (cancelled) return;
+              }
               rig.root.userData.appliedCostumeKey = costumeKey;
               applyCostumeToRig(rig, actor.costumeCmids || [], actor.costumeMtrls);
               applyObjectShadingMode(rig.root, enableShadingRef.current);
@@ -1531,13 +1532,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     });
 
     (async () => {
-      if (sceneData.actors.length + sceneData.props.length >= 2) {
-        await getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), false)
-          .then((f) => f.ensureFullBuffer())
-          .catch(() => {});
-      }
-      if (cancelled) return;
-
       await Promise.all(
         sceneData.props.map(async (prop) => {
           try {
@@ -1555,6 +1549,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             if (!rig) {
               const tmpl = await withRetry(() => loadTemplate(prop.tmplCno), () => cancelled);
               if (cancelled) return;
+              if (prop.costumeCmids && prop.costumeCmids.length > 0) {
+                await ensureTemplateCostumes(tmpl, prop.costumeCmids).catch(() => {});
+                if (cancelled) return;
+              }
               rig = instantiateTemplateRig(tmpl, prop.costumeCmids, prop.costumeMtrls);
               rig.root.userData = {
                 id: prop.id,
@@ -1568,6 +1566,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               existing.set(prop.id, rig);
               if (!cancelled) setSyncVersion((v) => v + 1);
             } else if (rig.root.userData.appliedCostumeKey !== costumeKey) {
+              if (prop.costumeCmids && prop.costumeCmids.length > 0) {
+                await ensureTemplateCostumes(rig.template, prop.costumeCmids).catch(() => {});
+                if (cancelled) return;
+              }
               rig.root.userData.appliedCostumeKey = costumeKey;
               applyCostumeToRig(rig, prop.costumeCmids || [], prop.costumeMtrls);
               applyObjectShadingMode(rig.root, enableShadingRef.current);

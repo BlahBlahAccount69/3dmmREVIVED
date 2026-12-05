@@ -11,6 +11,7 @@ import {
 import {
   CatalogActorItem,
   CatalogPropItem,
+  ensureTemplateCostumes,
   getTdtActionCelCount,
   loadTdtMaterialSwatches,
   loadTemplate,
@@ -236,6 +237,7 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
     });
   }, []);
 
+  const [, setCostumeSwatchVersion] = useState(0);
   const inspectedTmplCno = selectedActor?.tmplCno ?? selectedProp?.tmplCno ?? null;
   useEffect(() => {
     if (inspectedTmplCno === null) {
@@ -245,7 +247,11 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
     let cancelled = false;
     loadTemplate(inspectedTmplCno)
       .then((t) => {
-        if (!cancelled) setSelectedTemplate(t);
+        if (cancelled) return;
+        setSelectedTemplate(t);
+        void ensureTemplateCostumes(t).then(() => {
+          if (!cancelled) setCostumeSwatchVersion((v) => v + 1);
+        }).catch(() => {});
       })
       .catch(() => {
         if (!cancelled) setSelectedTemplate(null);

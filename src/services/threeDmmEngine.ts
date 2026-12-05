@@ -94,6 +94,9 @@ export interface ParsedTemplate {
   defaultPoseActions: ParsedAction[];
   bmdls: Map<number, THREE.BufferGeometry>;
   cmtls: Map<number, ParsedCmtl>;
+  cmtlLoadPromises?: Map<number, Promise<ParsedCmtl | null>>;
+  allCmtlsPromise?: Promise<void>;
+  palette?: Palette256;
   actionCache: Map<number, ParsedAction>;
   actionLoadPromises?: Map<number, Promise<ParsedAction | null>>;
   tmplsFile: ChunkyFile;
@@ -986,11 +989,20 @@ export function loadTemplate(
       name: (meta.name || (kid.chid === 0 ? 'At Rest' : `Action ${kid.chid}`)).replace(/\s*\*$/, ''),
     }));
 
-    // Load ALL CMTL costumes/textures cleanly (no artificial cap) so every texture & costume works
+    // Load ONLY default CMTLs (costumeSets[i][0]) immediately so actor/prop loading is near-instant;
+    // custom costumeCmids or full costume pickers hydrate cleanly via ensureTemplateCostumes().
     const cmtls = new Map<number, ParsedCmtl>();
+    const defaultCmids = new Set<number>();
+    for (const s of costumeSets) {
+      if (s.length > 0 && s[0] !== undefined) defaultCmids.add(s[0]);
+    }
     const cmtlKids = tmplsFile.findKids(tmplMeta, 'CMTL');
+    const initialCmtlKids =
+      defaultCmids.size > 0
+        ? cmtlKids.filter(({ kid }) => defaultCmids.has(kid.chid))
+        : cmtlKids.slice(0, 1);
     await Promise.all(
-      cmtlKids.map(async ({ kid, meta }) => {
+      initialCmtlKids.map(async ({ kid, meta }) => {
         const parsed = await parseCmtl(tmplsFile, meta, kid.chid, palette);
         cmtls.set(kid.chid, parsed);
       })
@@ -1011,6 +1023,8 @@ export function loadTemplate(
       defaultPoseActions: [],
       bmdls: new Map(),
       cmtls,
+      cmtlLoadPromises: new Map(),
+      palette,
       actionCache: new Map(),
       tmplsFile,
       tmplMeta,
@@ -1053,6 +1067,71 @@ export function loadTemplate(
     templateCache.set(key, tracked);
     return tracked;
   }
+  return p;
+}
+
+/**
+ * Ensures specific costume CMTLs (or all CMTLs if `cmids` is omitted) are loaded on a template.
+ */
+export async function ensureTemplateCostumes(
+  template: ParsedTemplate,
+  cmids?: number[]
+): Promise<void> {
+  if (!template.cmtlLoadPromises) {
+    template.cmtlLoadPromises = new Map();
+  }
+  const palette = template.palette || (await loadBasePalette());
+  template.palette = palette;
+
+  if (!cmids) {
+    if (template.allCmtlsPromise) return template.allCmtlsPromise;
+    const allKids = template.tmplsFile.findKids(template.tmplMeta, 'CMTL');
+    const missing = allKids.filter(({ kid }) => !template.cmtls.has(kid.chid));
+    if (missing.length === 0) return;
+    const job = Promise.all(
+      missing.map(({ kid, meta }) => ensureSingleCmtl(template, kid.chid, meta, palette))
+    ).then(() => undefined);
+    template.allCmtlsPromise = job.catch((err) => {
+      template.allCmtlsPromise = undefined;
+      throw err;
+    });
+    return template.allCmtlsPromise;
+  }
+
+  const uniqueMissing = Array.from(new Set(cmids)).filter(
+    (id) => Number.isFinite(id) && !template.cmtls.has(id)
+  );
+  if (uniqueMissing.length === 0) return;
+  const cmtlKids = template.tmplsFile.findKids(template.tmplMeta, 'CMTL');
+  await Promise.all(
+    uniqueMissing.map(async (cmid) => {
+      const match = cmtlKids.find(({ kid }) => kid.chid === cmid);
+      if (!match) return;
+      await ensureSingleCmtl(template, cmid, match.meta, palette);
+    })
+  );
+}
+
+function ensureSingleCmtl(
+  template: ParsedTemplate,
+  cmid: number,
+  meta: ChunkMeta,
+  palette: Palette256
+): Promise<ParsedCmtl | null> {
+  const cached = template.cmtls.get(cmid);
+  if (cached) return Promise.resolve(cached);
+  const promises = template.cmtlLoadPromises!;
+  const pending = promises.get(cmid);
+  if (pending) return pending;
+  const p = parseCmtl(template.tmplsFile, meta, cmid, palette)
+    .then((parsed) => {
+      template.cmtls.set(cmid, parsed);
+      return parsed;
+    })
+    .finally(() => {
+      promises.delete(cmid);
+    });
+  promises.set(cmid, p);
   return p;
 }
 
@@ -2017,58 +2096,25 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
 let preloadPromise: Promise<void> | null = null;
 
 /**
- * Preloads shared 3DMM archives, all scene camera views (MBMP/ZBMP/CAM), and actor/prop templates.
- * Upgrades .3CN archives to single full-buffer downloads before preloading all views/templates so static
- * CDNs like GitHub Pages never hit Range rate limits or HTTP/2 partial-response drops.
+ * Lightly warms the opening scene view, SOUND.3TH (42 KB), and CHN2 archive headers/indexes
+ * (~500 KB total) via HTTP Range requests so movies open immediately without a 76.5 MB stall.
  */
 export function preloadThreeDmmAssets(catalog: ThreeDmmCatalog): Promise<void> {
   if (preloadPromise) return preloadPromise;
 
   preloadPromise = (async () => {
-    // 1. Warm the opening scene's first view right away
     const firstScene = catalog.scenes[0];
-    if (firstScene?.views[0]) {
-      await loadBackgroundView(firstScene.bkgdCno, firstScene.views[0].icam).catch(() => {});
-    }
-
-    // 2. Download each shared .3CN archive once cleanly instead of spamming thousands of Range requests
     await Promise.allSettled([
-      getArchive(assetUrl('3dmm/3dmovie/BKGDS.3CN'), false).then((a) => a.ensureFullBuffer()),
-      getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), false).then((a) => a.ensureFullBuffer()),
-      getArchive(assetUrl('3dmm/3dmovie/MTRLS.3CN'), false).then((a) => a.ensureFullBuffer()),
-      getArchive(assetUrl('3dmm/3dmovie/TDFS.3CN'), false).then((a) => a.ensureFullBuffer()),
-      getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), false).then((a) => a.ensureFullBuffer()),
+      firstScene?.views[0]
+        ? loadBackgroundView(firstScene.bkgdCno, firstScene.views[0].icam).catch(() => {})
+        : Promise.resolve(),
+      getArchive(assetUrl('3dmm/3dmovie/BKGDS.3CN'), false),
+      getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), false),
+      getArchive(assetUrl('3dmm/3dmovie/MTRLS.3CN'), false),
+      getArchive(assetUrl('3dmm/3dmovie/TDFS.3CN'), false),
+      getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), false),
       getArchive(assetUrl('3dmm/3dmovie/SOUND.3TH'), true),
     ]);
-
-    // 3. Hydrate all camera views and actor/prop templates directly from RAM buffers
-    const tasks: (() => Promise<unknown>)[] = [];
-    for (const sc of catalog.scenes) {
-      for (const v of sc.views) {
-        tasks.push(() => loadBackgroundView(sc.bkgdCno, v.icam));
-      }
-    }
-    for (const actor of catalog.actors) {
-      tasks.push(() => loadTemplate(actor.tmplCno));
-    }
-    for (const prop of catalog.props) {
-      tasks.push(() => loadTemplate(prop.tmplCno));
-    }
-
-    const CONCURRENCY = 4;
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < tasks.length) {
-        const job = tasks[cursor++];
-        try {
-          await job();
-        } catch {
-          // Ignore individual asset preload failures
-        }
-      }
-    };
-
-    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
   })().catch((err) => {
     preloadPromise = null;
     throw err;

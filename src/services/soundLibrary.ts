@@ -745,14 +745,16 @@ class Sound3DMMManager {
     customChunky?: ChunkyFile
   ): Promise<{ audioData: string; midiData?: string; isMidi: boolean; name?: string } | null> {
     try {
-      const snds = await getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), false);
-      let archive: ChunkyFile = customChunky || snds;
-      let msndMeta = archive.getChunkMeta('MSND', msndCno);
-      if (!msndMeta && customChunky) {
-        archive = snds;
+      let archive: ChunkyFile | null = null;
+      let msndMeta = customChunky?.getChunkMeta('MSND', msndCno);
+      if (msndMeta && customChunky) {
+        archive = customChunky;
+      } else {
+        const snds = await getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), false);
         msndMeta = snds.getChunkMeta('MSND', msndCno);
+        archive = snds;
       }
-      if (!msndMeta) return null;
+      if (!msndMeta || !archive) return null;
 
       const waveKid = archive.findKid(msndMeta, 'WAVE');
       if (waveKid) {

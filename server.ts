@@ -11,6 +11,9 @@ import {
   extractRequestedActorCount,
   extractRequestedSceneCount,
   MODEL_FALLBACK_CHAIN,
+  type MoviePlotDigest,
+  PLOT_GENERATOR_SYSTEM_INSTRUCTION,
+  PLOT_RESPONSE_SCHEMA,
 } from './src/services/aiTrainingContext.ts';
 import {
   selectFullTrainedCorpusContext,
@@ -306,6 +309,59 @@ async function generateWithFallback(
   throw lastErr || new Error('All Gemini models failed to generate a movie.');
 }
 
+async function generatePlotWithFallback(movieDigest: MoviePlotDigest): Promise<string> {
+  const primaryKey = process.env.GEMINI_API_KEY?.trim() || null;
+  const dotEnvKey = readDotEnvGeminiKey();
+  const candidateKeys: string[] = [];
+  if (primaryKey) candidateKeys.push(primaryKey);
+  if (dotEnvKey && dotEnvKey !== primaryKey) candidateKeys.push(dotEnvKey);
+
+  if (candidateKeys.length === 0) {
+    throw new Error('GEMINI_API_KEY is not set in the server environment or .env file.');
+  }
+
+  const userMessage = JSON.stringify({
+    instruction:
+      'Write a clear, cohesive plot summary for this exact 3D Movie Maker movie so the viewer watching it understands what happens from start to finish.',
+    movie: movieDigest,
+  });
+
+  let lastErr: unknown;
+  for (let keyIdx = 0; keyIdx < candidateKeys.length; keyIdx++) {
+    const client = createGeminiClient(candidateKeys[keyIdx]);
+    for (const entry of MODEL_FALLBACK_CHAIN) {
+      const sdkThinking = toSdkThinkingLevel(entry.thinkingLevel);
+      try {
+        const response = await client.models.generateContent({
+          model: entry.model,
+          contents: userMessage,
+          config: {
+            systemInstruction: PLOT_GENERATOR_SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            responseSchema: PLOT_RESPONSE_SCHEMA as unknown as Schema,
+            maxOutputTokens: 2048,
+            ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
+          },
+        });
+        const text = response.text?.trim();
+        if (!text) {
+          throw new Error(`Gemini (${entry.model}) returned an empty plot response.`);
+        }
+        const parsed = JSON.parse(text) as { plot?: string };
+        const cleanPlot = (parsed?.plot || '').trim();
+        if (!cleanPlot) {
+          throw new Error(`Gemini (${entry.model}) returned an empty plot.`);
+        }
+        return cleanPlot;
+      } catch (err: unknown) {
+        lastErr = err;
+        console.warn(`Gemini plot generation failed [key #${keyIdx + 1}, model=${entry.model}]:`, err);
+      }
+    }
+  }
+  throw lastErr || new Error('All Gemini models failed to generate a plot.');
+}
+
 const SAPI4_VOICE_LIMITS: Record<
   string,
   { voice: string; minPitch: number; maxPitch: number; defPitch: number; minSpeed: number; maxSpeed: number; defSpeed: number }
@@ -548,6 +604,44 @@ async function startServer() {
       console.error('Gemini movie generation error:', err);
       const message =
         err instanceof Error ? err.message : 'Failed to generate movie with Gemini AI.';
+      const status = /PERMISSION_DENIED|403/i.test(message)
+        ? 403
+        : /RESOURCE_EXHAUSTED|429/i.test(message)
+        ? 429
+        : /INVALID_ARGUMENT|400/i.test(message)
+        ? 400
+        : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.options(['/api/ai/add-plot', '/api/ai/add-plot/'], (_req, res) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    res.sendStatus(204);
+  });
+
+  app.post(['/api/ai/add-plot', '/api/ai/add-plot/'], async (req, res) => {
+    if (!process.env.GEMINI_API_KEY?.trim() && !readDotEnvGeminiKey()) {
+      res.status(500).json({
+        error:
+          'GEMINI_API_KEY is missing on the server. Add it in Settings > Secrets and try again.',
+      });
+      return;
+    }
+
+    const { movieDigest } = (req.body || {}) as { movieDigest?: MoviePlotDigest };
+    if (!movieDigest || !Array.isArray(movieDigest.scenes) || movieDigest.scenes.length === 0) {
+      res.status(400).json({ error: 'Movie must have at least one scene to generate a plot.' });
+      return;
+    }
+
+    try {
+      const plot = await generatePlotWithFallback(movieDigest);
+      res.json({ plot });
+    } catch (err: unknown) {
+      console.error('Gemini add-plot error:', err);
+      const message =
+        err instanceof Error ? err.message : 'Failed to generate a plot with Gemini AI.';
       const status = /PERMISSION_DENIED|403/i.test(message)
         ? 403
         : /RESOURCE_EXHAUSTED|429/i.test(message)

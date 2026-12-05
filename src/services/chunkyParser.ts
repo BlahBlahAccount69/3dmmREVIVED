@@ -65,9 +65,29 @@ export class ChunkyFile {
   private rawChunkPromises = new Map<string, Promise<Uint8Array>>();
   private pendingFullLoad: Promise<Uint8Array> | null = null;
   private rangeSupported: boolean | null = null;
+  private consecutiveRangeFailures = 0;
+  private activeRangeCount = 0;
+  private rangeWaitQueue: Array<() => void> = [];
+  private static readonly MAX_CONCURRENT_RANGE = 8;
 
   private constructor(url: string | null) {
     this.url = url;
+  }
+
+  private async withRangeSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.activeRangeCount >= ChunkyFile.MAX_CONCURRENT_RANGE) {
+      await new Promise<void>((resolve) => {
+        this.rangeWaitQueue.push(resolve);
+      });
+    }
+    this.activeRangeCount++;
+    try {
+      return await fn();
+    } finally {
+      this.activeRangeCount--;
+      const next = this.rangeWaitQueue.shift();
+      if (next) next();
+    }
   }
 
   public static fromBuffer(buffer: ArrayBuffer | Uint8Array, url: string | null = null): ChunkyFile {
@@ -95,7 +115,7 @@ export class ChunkyFile {
     try {
       const headRes = await fetchWithRetry(
         url,
-        { headers: { Range: 'bytes=0-63' }, cache: 'no-store' },
+        { headers: { Range: 'bytes=0-63' }, cache: 'default' },
         2
       );
       if (headRes.status === 206) {
@@ -108,7 +128,7 @@ export class ChunkyFile {
             url,
             {
               headers: { Range: `bytes=${fpIndex}-${fpIndex + cbIndex - 1}` },
-              cache: 'no-store',
+              cache: 'default',
             },
             2
           );
@@ -281,29 +301,70 @@ export class ChunkyFile {
     const job = (async (): Promise<Uint8Array> => {
       if (this.rangeSupported && this.url) {
         try {
-          const res = await fetchWithRetry(
-            this.url,
-            {
-              headers: { Range: `bytes=${meta.fp}-${meta.fp + meta.cb - 1}` },
-              cache: 'no-store',
-            },
-            2
-          );
-          if (res.status === 206) {
-            const bytes = new Uint8Array(await res.arrayBuffer());
-            if (bytes.length === meta.cb) return bytes;
-          } else if (res.status === 200) {
-            const fullBuf = new Uint8Array(await res.arrayBuffer());
-            if (isChn2Header(fullBuf) && meta.fp + meta.cb <= fullBuf.length) {
-              this.fullBuffer = fullBuf;
-              this.rangeSupported = false;
-              return fullBuf.subarray(meta.fp, meta.fp + meta.cb);
+          const rangeData = await this.withRangeSlot(async () => {
+            if (this.fullBuffer && meta.fp + meta.cb <= this.fullBuffer.length) {
+              return this.fullBuffer.subarray(meta.fp, meta.fp + meta.cb);
             }
-          }
+            const res = await fetchWithRetry(
+              this.url!,
+              {
+                headers: { Range: `bytes=${meta.fp}-${meta.fp + meta.cb - 1}` },
+                cache: 'default',
+              },
+              3
+            );
+            if (res.status === 206) {
+              const bytes = new Uint8Array(await res.arrayBuffer());
+              if (bytes.length === meta.cb) {
+                this.consecutiveRangeFailures = 0;
+                return bytes;
+              }
+            } else if (res.status === 200) {
+              const fullBuf = new Uint8Array(await res.arrayBuffer());
+              if (isChn2Header(fullBuf) && meta.fp + meta.cb <= fullBuf.length) {
+                this.fullBuffer = fullBuf;
+                this.rangeSupported = false;
+                return fullBuf.subarray(meta.fp, meta.fp + meta.cb);
+              }
+            } else if (res.status === 416) {
+              this.rangeSupported = false;
+            }
+            return null;
+          });
+          if (rangeData) return rangeData;
         } catch {
-          // Range request rejected or throttled by CDN; upgrade cleanly to full buffer
+          // Transient Range socket/HTTP error handled below
         }
-        this.rangeSupported = false;
+        this.consecutiveRangeFailures++;
+        if (this.consecutiveRangeFailures >= 4) {
+          this.rangeSupported = false;
+        } else {
+          // Single retry directly via Range before giving up on Range for the whole archive
+          try {
+            const retryBytes = await this.withRangeSlot(async () => {
+              const res = await fetchWithRetry(
+                this.url!,
+                {
+                  headers: { Range: `bytes=${meta.fp}-${meta.fp + meta.cb - 1}` },
+                  cache: 'default',
+                },
+                2
+              );
+              if (res.status === 206) {
+                const bytes = new Uint8Array(await res.arrayBuffer());
+                if (bytes.length === meta.cb) {
+                  this.consecutiveRangeFailures = 0;
+                  return bytes;
+                }
+              }
+              return null;
+            });
+            if (retryBytes) return retryBytes;
+          } catch {
+            // fall through to full-buffer fallback
+          }
+          this.rangeSupported = false;
+        }
       }
 
       const buf = await this.loadFullBuffer();

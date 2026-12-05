@@ -142,6 +142,18 @@ export async function loadOfficial3mmMovie(
   };
 
   const mvieMeta = chunky.getChunksByType('MVIE')[0];
+  let parsedPlot: string | undefined;
+  const plotKid = mvieMeta ? chunky.findKid(mvieMeta, 'PLOT') : null;
+  if (plotKid) {
+    try {
+      const pBytes = await chunky.readChunk('PLOT', plotKid.cno);
+      const pText = new TextDecoder().decode(pBytes).trim();
+      if (pText) parsedPlot = pText;
+    } catch {
+      // ignore optional PLOT read error
+    }
+  }
+
   const scenKids = mvieMeta
     ? chunky
         .findKids(mvieMeta, 'SCEN')
@@ -149,11 +161,9 @@ export async function loadOfficial3mmMovie(
         .map((k) => k.meta)
     : chunky.getChunksByType('SCEN');
 
-  const scenes: Scene[] = [];
-
-  for (let sIdx = 0; sIdx < scenKids.length; sIdx++) {
-    const scenMeta = scenKids[sIdx];
-    const scenBytes = await chunky.readChunk('SCEN', scenMeta.cno);
+  const scenes: Scene[] = await Promise.all(
+    scenKids.map(async (scenMeta, sIdx): Promise<Scene> => {
+      const scenBytes = await chunky.readChunk('SCEN', scenMeta.cno);
     const sDv = new DataView(scenBytes.buffer, scenBytes.byteOffset, scenBytes.byteLength);
     const nfrmLast = sDv.getInt32(4, true);
     const nfrmFirst = sDv.getInt32(8, true);
@@ -508,137 +518,143 @@ export async function loadOfficial3mmMovie(
     }
 
     const actrKids = chunky.findKids(scenMeta, 'ACTR');
-    for (let aIdx = 0; aIdx < actrKids.length; aIdx++) {
-      const actrMeta = actrKids[aIdx].meta;
-      const actrBytes = await chunky.readChunk('ACTR', actrMeta.cno);
-      const aDv = new DataView(actrBytes.buffer, actrBytes.byteOffset, actrBytes.byteLength);
+    const actrResults = await Promise.all(
+      actrKids.map(async ({ meta: actrMeta }, aIdx) => {
+        const localAudios: ImportedAudioCue[] = [];
+        const actrBytes = await chunky.readChunk('ACTR', actrMeta.cno);
+        const aDv = new DataView(actrBytes.buffer, actrBytes.byteOffset, actrBytes.byteLength);
 
-      const actrBaseX = readFixed16(aDv, 4);
-      const actrBaseY = readFixed16(aDv, 8);
-      const actrBaseZ = readFixed16(aDv, 12);
-      const tmplTagCtg = actrBytes.length >= 44 ? readTagReversed(actrBytes, 36) : '';
-      const tmplCno = actrBytes.length >= 44 ? aDv.getUint32(40, true) : 0;
+        const actrBaseX = readFixed16(aDv, 4);
+        const actrBaseY = readFixed16(aDv, 8);
+        const actrBaseZ = readFixed16(aDv, 12);
+        const tmplTagCtg = actrBytes.length >= 44 ? readTagReversed(actrBytes, 36) : '';
+        const tmplCno = actrBytes.length >= 44 ? aDv.getUint32(40, true) : 0;
 
-      const tdtTmplMeta = tmplTagCtg === 'TMPL' ? chunky.getChunkMeta('TMPL', tmplCno) : null;
-      const tdtKid = tdtTmplMeta ? chunky.findKid(tdtTmplMeta, 'TDT ') : null;
+        const tdtTmplMeta = tmplTagCtg === 'TMPL' ? chunky.getChunkMeta('TMPL', tmplCno) : null;
+        const tdtKid = tdtTmplMeta ? chunky.findKid(tdtTmplMeta, 'TDT ') : null;
 
-      let tdtSpec: { text: string; tdts: number; tdfCno: number } | null = null;
-      if (tdtKid && tdtTmplMeta) {
-        const tdtBytes = await chunky.readChunk('TDT ', tdtKid.cno);
-        if (tdtBytes.length >= 24) {
-          const tdv = new DataView(tdtBytes.buffer, tdtBytes.byteOffset, tdtBytes.byteLength);
-          tdtSpec = {
-            text: tdtTmplMeta.name || '',
-            tdts: tdv.getInt32(4, true),
-            tdfCno: tdv.getInt32(20, true),
-          };
+        let tdtSpec: { text: string; tdts: number; tdfCno: number } | null = null;
+        if (tdtKid && tdtTmplMeta) {
+          const tdtBytes = await chunky.readChunk('TDT ', tdtKid.cno);
+          if (tdtBytes.length >= 24) {
+            const tdv = new DataView(tdtBytes.buffer, tdtBytes.byteOffset, tdtBytes.byteLength);
+            tdtSpec = {
+              text: tdtTmplMeta.name || '',
+              tdts: tdv.getInt32(4, true),
+              tdfCno: tdv.getInt32(20, true),
+            };
+          }
         }
-      }
 
-      const inActorCat = catalog.actors.find((a) => a.tmplCno === tmplCno);
-      const inPropCat = catalog.props.find((p) => p.tmplCno === tmplCno);
-      if (tmplTagCtg !== 'TMPL' || (!inActorCat && !inPropCat && !tdtSpec)) {
-        continue;
-      }
-
-      // Parse PATH chunk (GL of RPT { dxr, dyr, dzr, dwr })
-      const pathNodes: PathNode[] = [];
-      const pathKid = chunky.findKid(actrMeta, 'PATH');
-      if (pathKid) {
-        const pathBytes = await chunky.readChunk('PATH', pathKid.cno);
-        const gl = parseGL(pathBytes);
-        for (let p = 0; p < gl.count; p++) {
-          const o = gl.entryOffset(p);
-          pathNodes.push({
-            x: readFixed16(gl.dv, o + 0),
-            y: readFixed16(gl.dv, o + 4),
-            z: readFixed16(gl.dv, o + 8),
-            dwr: readFixed16(gl.dv, o + 12),
-          });
+        const inActorCat = catalog.actors.find((a) => a.tmplCno === tmplCno);
+        const inPropCat = catalog.props.find((p) => p.tmplCno === tmplCno);
+        if (tmplTagCtg !== 'TMPL' || (!inActorCat && !inPropCat && !tdtSpec)) {
+          return null;
         }
-      }
 
-      // Preload template actions so we know cel dwr step lengths and names
-      let tmplObj = null;
-      const loadedActions = new Map<number, ParsedAction>();
-      if (!tdtSpec) {
-        try {
-          tmplObj = await loadTemplate(tmplCno);
-        } catch {
-          tmplObj = null;
+        // Parse PATH chunk (GL of RPT { dxr, dyr, dzr, dwr })
+        const pathNodes: PathNode[] = [];
+        const pathKid = chunky.findKid(actrMeta, 'PATH');
+        if (pathKid) {
+          const pathBytes = await chunky.readChunk('PATH', pathKid.cno);
+          const gl = parseGL(pathBytes);
+          for (let p = 0; p < gl.count; p++) {
+            const o = gl.entryOffset(p);
+            pathNodes.push({
+              x: readFixed16(gl.dv, o + 0),
+              y: readFixed16(gl.dv, o + 4),
+              z: readFixed16(gl.dv, o + 8),
+              dwr: readFixed16(gl.dv, o + 12),
+            });
+          }
         }
-      }
 
-      let firstAnid = 0;
-      let firstActionName = 'At Rest';
-      const actionKeyframes: Record<number, ActionKeyframe> = {};
-      const costumeCmids: number[] = [];
-      const costumeMtrls: CostumeMtrlOverride[] = [];
-      const keyframes: Record<number, KeyframePosition> = {};
+        // Preload template actions so we know cel dwr step lengths and names
+        let tmplObj = null;
+        const loadedActions = new Map<number, ParsedAction>();
+        if (!tdtSpec) {
+          try {
+            tmplObj = await loadTemplate(tmplCno);
+          } catch {
+            tmplObj = null;
+          }
+        }
 
-      const ggaeMeta = chunky.findKid(actrMeta, 'GGAE');
+        let firstAnid = 0;
+        let firstActionName = 'At Rest';
+        const actionKeyframes: Record<number, ActionKeyframe> = {};
+        const costumeCmids: number[] = [];
+        const costumeMtrls: CostumeMtrlOverride[] = [];
+        const keyframes: Record<number, KeyframePosition> = {};
 
-      interface ParsedAev {
-        aet: number;
-        frame: number;
-        irpt: number;
-        dwrOffset: number;
-        varOffset: number;
-        varLength: number;
-      }
-      const eventsByFrame = new Map<number, ParsedAev[]>();
+        const ggaeMeta = chunky.findKid(actrMeta, 'GGAE');
 
-      if (ggaeMeta) {
-        const ggaeBytes = await chunky.readChunk('GGAE', ggaeMeta.cno);
-        const gg = parseGG(ggaeBytes);
-        for (let i = 0; i < gg.count; i++) {
-          const e = gg.getEntry(i);
-          const aet = gg.dv.getInt32(e.fixedOffset + 0, true);
-          const nfrm = gg.dv.getInt32(e.fixedOffset + 4, true);
-          // RTEL: dnFrm(4), irpt(4), dwrOffset(4)
-          const irpt = gg.dv.getInt32(e.fixedOffset + 12, true);
-          const dwrOffset = readFixed16(gg.dv, e.fixedOffset + 16);
-          const f = Math.max(0, Math.min(totalFrames, nfrm - nfrmFirst));
+        interface ParsedAev {
+          aet: number;
+          frame: number;
+          irpt: number;
+          dwrOffset: number;
+          varOffset: number;
+          varLength: number;
+        }
+        const eventsByFrame = new Map<number, ParsedAev[]>();
 
-          // Extract aetSnd (aet === 6) into audio cues
-          if (aet === 6 && e.varLength >= 44) {
-            const fLoop = gg.dv.getInt32(e.varOffset + 0, true) !== 0;
-            const sty = gg.dv.getInt32(e.varOffset + 16, true);
-            const fNoSound = gg.dv.getInt32(e.varOffset + 20, true) !== 0;
-            const ctg = readTagReversed(gg.data, e.varOffset + 36);
-            const msndCno = gg.dv.getUint32(e.varOffset + 40, true);
-            if (!fNoSound && ctg === 'MSND') {
-              const isStopper = msndCno === 20479 || msndCno === 12707;
-              audios.push({
-                id: `asnd_${sIdx}_${aIdx}_${i}`,
-                frame: f,
-                filename: isStopper
-                  ? msndCno === 20479
-                    ? 'Stop Music'
-                    : 'Stop Sound'
-                  : `${inActorCat?.name || inPropCat?.name || 'Actor'} Sound #${msndCno}`,
-                audioData: '',
-                isMidi: sty === 4 || msndCno === 20479,
-                loop: (fLoop || sty === 4) && !isStopper,
-                msndCno,
-                isStopper,
-              });
+        if (ggaeMeta) {
+          const ggaeBytes = await chunky.readChunk('GGAE', ggaeMeta.cno);
+          const gg = parseGG(ggaeBytes);
+          const neededAnids = new Set<number>();
+          for (let i = 0; i < gg.count; i++) {
+            const e = gg.getEntry(i);
+            const aet = gg.dv.getInt32(e.fixedOffset + 0, true);
+            const nfrm = gg.dv.getInt32(e.fixedOffset + 4, true);
+            // RTEL: dnFrm(4), irpt(4), dwrOffset(4)
+            const irpt = gg.dv.getInt32(e.fixedOffset + 12, true);
+            const dwrOffset = readFixed16(gg.dv, e.fixedOffset + 16);
+            const f = Math.max(0, Math.min(totalFrames, nfrm - nfrmFirst));
+
+            // Extract aetSnd (aet === 6) into audio cues
+            if (aet === 6 && e.varLength >= 44) {
+              const fLoop = gg.dv.getInt32(e.varOffset + 0, true) !== 0;
+              const sty = gg.dv.getInt32(e.varOffset + 16, true);
+              const fNoSound = gg.dv.getInt32(e.varOffset + 20, true) !== 0;
+              const ctg = readTagReversed(gg.data, e.varOffset + 36);
+              const msndCno = gg.dv.getUint32(e.varOffset + 40, true);
+              if (!fNoSound && ctg === 'MSND') {
+                const isStopper = msndCno === 20479 || msndCno === 12707;
+                localAudios.push({
+                  id: `asnd_${sIdx}_${aIdx}_${i}`,
+                  frame: f,
+                  filename: isStopper
+                    ? msndCno === 20479
+                      ? 'Stop Music'
+                      : 'Stop Sound'
+                    : `${inActorCat?.name || inPropCat?.name || 'Actor'} Sound #${msndCno}`,
+                  audioData: '',
+                  isMidi: sty === 4 || msndCno === 20479,
+                  loop: (fLoop || sty === 4) && !isStopper,
+                  msndCno,
+                  isStopper,
+                });
+              }
             }
+
+            if (aet === 1 && e.varLength >= 4 && tmplObj) {
+              neededAnids.add(gg.dv.getInt32(e.varOffset, true));
+            }
+
+            const arr = eventsByFrame.get(f) || [];
+            arr.push({ aet, frame: f, irpt, dwrOffset, varOffset: e.varOffset, varLength: e.varLength });
+            eventsByFrame.set(f, arr);
           }
 
-          // Collect aetActn upfront so actions preload before path simulation
-          if (aet === 1 && e.varLength >= 4 && tmplObj) {
-            const nextAnid = gg.dv.getInt32(e.varOffset, true);
-            if (!loadedActions.has(nextAnid)) {
-              const act = await loadAction(tmplObj, nextAnid);
-              if (act) loadedActions.set(nextAnid, act);
-            }
+          if (tmplObj && neededAnids.size > 0) {
+            await Promise.all(
+              Array.from(neededAnids).map(async (nextAnid) => {
+                const act = await loadAction(tmplObj!, nextAnid);
+                if (act) loadedActions.set(nextAnid, act);
+              })
+            );
           }
-
-          const arr = eventsByFrame.get(f) || [];
-          arr.push({ aet, frame: f, irpt, dwrOffset, varOffset: e.varOffset, varLength: e.varLength });
-          eventsByFrame.set(f, arr);
-        }
 
         // Simulate frame-by-frame route & events (matching ACTOR.CPP: subroute is relative to ACTR _dxs/_dys/_dzs)
         let subX = 0;
@@ -1044,16 +1060,20 @@ export async function loadOfficial3mmMovie(
               // ignore malformed TDTA
             }
           }
-          tdtTexts.push({
-            id: `tdt_${sIdx}_${aIdx}_${tmplCno}`,
-            text: tdtSpec.text,
-            tdfCno: tdtSpec.tdfCno,
-            tdts: tdtSpec.tdts,
-            mtrlCno: costumeMtrls[0]?.mtrlCno,
-            ...(tdtAction ? { action: tdtAction } : {}),
-            ...(tdtActionKeyframes ? { actionKeyframes: tdtActionKeyframes } : {}),
-            keyframes: sparseKeyframes,
-          });
+          return {
+            kind: 'tdt' as const,
+            localAudios,
+            item: {
+              id: `tdt_${sIdx}_${aIdx}_${tmplCno}`,
+              text: tdtSpec.text,
+              tdfCno: tdtSpec.tdfCno,
+              tdts: tdtSpec.tdts,
+              mtrlCno: costumeMtrls[0]?.mtrlCno,
+              ...(tdtAction ? { action: tdtAction } : {}),
+              ...(tdtActionKeyframes ? { actionKeyframes: tdtActionKeyframes } : {}),
+              keyframes: sparseKeyframes,
+            } satisfies TdtTextEntity,
+          };
         }
       } else if (inPropCat) {
         const propAkfs: Record<number, PropActionKeyframe> = {};
@@ -1074,80 +1094,103 @@ export async function loadOfficial3mmMovie(
             ? firstAnid
             : (tmplObj?.actions[0]?.anid ?? 0);
 
-        props.push({
-          id: `prop_${sIdx}_${aIdx}_${tmplCno}`,
-          tmplCno,
-          name: inPropCat.name,
-          action: defPropActName,
-          anid: defPropAnid,
-          actionKeyframes: Object.keys(propAkfs).length > 0 ? propAkfs : undefined,
-          costumeCmids: costumeCmids.length > 0 ? costumeCmids : undefined,
-          costumeMtrls: costumeMtrls.length > 0 ? costumeMtrls : undefined,
-          keyframes: sparseKeyframes,
-        });
+        return {
+          kind: 'prop' as const,
+          localAudios,
+          item: {
+            id: `prop_${sIdx}_${aIdx}_${tmplCno}`,
+            tmplCno,
+            name: inPropCat.name,
+            action: defPropActName,
+            anid: defPropAnid,
+            actionKeyframes: Object.keys(propAkfs).length > 0 ? propAkfs : undefined,
+            costumeCmids: costumeCmids.length > 0 ? costumeCmids : undefined,
+            costumeMtrls: costumeMtrls.length > 0 ? costumeMtrls : undefined,
+            keyframes: sparseKeyframes,
+          } satisfies PropEntity,
+        };
       } else if (inActorCat) {
-        actors.push({
-          id: `actor_${sIdx}_${aIdx}_${tmplCno}`,
-          tmplCno,
-          name: inActorCat.name,
-          anid: firstAnid,
-          actionName: firstActionName,
-          actionKeyframes: Object.keys(actionKeyframes).length > 0 ? actionKeyframes : undefined,
-          costumeCmids: costumeCmids.length > 0 ? costumeCmids : undefined,
-          costumeMtrls: costumeMtrls.length > 0 ? costumeMtrls : undefined,
-          keyframes: sparseKeyframes,
-        });
+        return {
+          kind: 'actor' as const,
+          localAudios,
+          item: {
+            id: `actor_${sIdx}_${aIdx}_${tmplCno}`,
+            tmplCno,
+            name: inActorCat.name,
+            anid: firstAnid,
+            actionName: firstActionName,
+            actionKeyframes: Object.keys(actionKeyframes).length > 0 ? actionKeyframes : undefined,
+            costumeCmids: costumeCmids.length > 0 ? costumeCmids : undefined,
+            costumeMtrls: costumeMtrls.length > 0 ? costumeMtrls : undefined,
+            keyframes: sparseKeyframes,
+          } satisfies ActorEntity,
+        };
       }
+      return { kind: 'skip' as const, localAudios };
+    })
+  );
+
+    for (const res of actrResults) {
+      if (!res) continue;
+      if (res.localAudios.length > 0) audios.push(...res.localAudios);
+      if (res.kind === 'actor') actors.push(res.item);
+      else if (res.kind === 'prop') props.push(res.item);
+      else if (res.kind === 'tdt') tdtTexts.push(res.item);
     }
 
-    // Hydrate audioData (WAV) OR midiData (MIDS) for all extracted MSND cues (including custom MSND:0, playlists & stoppers)
-    const dedupedAudios: ImportedAudioCue[] = [];
+    // Hydrate audioData (WAV) OR midiData (MIDS) concurrently for all extracted MSND cues
+    const uniqueAudios: ImportedAudioCue[] = [];
     const seenAudioKeys = new Set<string>();
     for (const cue of audios) {
       const k = `${cue.frame}:${cue.msndCno}:${cue.playlist ? cue.playlist.length : 1}`;
       if (seenAudioKeys.has(k)) continue;
       seenAudioKeys.add(k);
-
-      if (cue.isStopper) {
-        dedupedAudios.push(cue);
-        continue;
-      }
-
-      if (cue.playlist && cue.playlist.length > 0) {
-        const hydratedList: NonNullable<ImportedAudioCue['playlist']> = [];
-        for (const item of cue.playlist) {
-          const subCno = (item as { msndCno?: number }).msndCno;
-          if (subCno !== undefined) {
-            const ex = await sound3DMM.extractMsndCueData(subCno, chunky);
-            if (ex) hydratedList.push(ex);
-          }
-        }
-        if (hydratedList.length > 0) {
-          cue.playlist = hydratedList;
-          cue.isMidi = Boolean(hydratedList[0].isMidi);
-          cue.midiData = hydratedList[0].midiData;
-          cue.audioData = hydratedList[0].audioData || '';
-          cue.filename = hydratedList.map((h) => h.name || '').filter(Boolean).join(' -> ') || cue.filename;
-          dedupedAudios.push(cue);
-        }
-        continue;
-      }
-
-      if (cue.msndCno !== undefined && cue.msndCno >= 0) {
-        const extracted = await sound3DMM.extractMsndCueData(cue.msndCno, chunky);
-        if (extracted) {
-          if (extracted.audioData) cue.audioData = extracted.audioData;
-          if (extracted.midiData) {
-            cue.midiData = extracted.midiData;
-            cue.isMidi = true;
-          }
-          if (extracted.name) cue.filename = extracted.name;
-          dedupedAudios.push(cue);
-        }
-      }
+      uniqueAudios.push(cue);
     }
 
-    scenes.push({
+    const hydratedAudios = await Promise.all(
+      uniqueAudios.map(async (cue): Promise<ImportedAudioCue | null> => {
+        if (cue.isStopper) return cue;
+
+        if (cue.playlist && cue.playlist.length > 0) {
+          const hydratedList = (
+            await Promise.all(
+              cue.playlist.map(async (item) => {
+                const subCno = (item as { msndCno?: number }).msndCno;
+                if (subCno === undefined) return null;
+                return sound3DMM.extractMsndCueData(subCno, chunky);
+              })
+            )
+          ).filter((ex): ex is NonNullable<typeof ex> => Boolean(ex));
+          if (hydratedList.length > 0) {
+            cue.playlist = hydratedList;
+            cue.isMidi = Boolean(hydratedList[0].isMidi);
+            cue.midiData = hydratedList[0].midiData;
+            cue.audioData = hydratedList[0].audioData || '';
+            cue.filename = hydratedList.map((h) => h.name || '').filter(Boolean).join(' -> ') || cue.filename;
+            return cue;
+          }
+          return null;
+        }
+
+        if (cue.msndCno !== undefined && cue.msndCno >= 0) {
+          const extracted = await sound3DMM.extractMsndCueData(cue.msndCno, chunky);
+          if (extracted) {
+            if (extracted.audioData) cue.audioData = extracted.audioData;
+            if (extracted.midiData) {
+              cue.midiData = extracted.midiData;
+              cue.isMidi = true;
+            }
+            if (extracted.name) cue.filename = extracted.name;
+            return cue;
+          }
+        }
+        return null;
+      })
+    );
+    const dedupedAudios = hydratedAudios.filter((a): a is ImportedAudioCue => Boolean(a));
+
+    return {
       id: `scene_3mm_${sIdx}`,
       bkgdCno: matchedBg.bkgdCno,
       sceneName: matchedBg.name,
@@ -1162,11 +1205,13 @@ export async function loadOfficial3mmMovie(
       textBoxes: textBoxes.length > 0 ? textBoxes : undefined,
       audios: dedupedAudios,
       totalFrames,
-    });
-  }
+    };
+  })
+  );
 
   return {
     title: fallbackTitle.replace(/\.3mm$/i, ''),
+    ...(parsedPlot ? { plot: parsedPlot } : {}),
     scenes:
       scenes.length > 0
         ? scenes

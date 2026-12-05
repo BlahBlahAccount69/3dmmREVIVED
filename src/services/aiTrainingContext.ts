@@ -535,3 +535,46 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
     required: ['title', 'plot', 'scenes'],
   };
 }
+
+export interface MoviePlotDigest {
+  title: string;
+  sceneCount: number;
+  scenes: Array<{
+    sceneNumber: number;
+    sceneName: string;
+    durationSeconds: number;
+    transition?: string;
+    cameraCutsCount: number;
+    actors: Array<{
+      name: string;
+      actions: string[];
+      moves?: boolean;
+      appearsMidScene?: boolean;
+      disappearsMidScene?: boolean;
+    }>;
+    props: Array<{
+      name: string;
+      actions: string[];
+    }>;
+    words3D: string[];
+    captionsAndCredits: string[];
+    soundsAndMusic: string[];
+  }>;
+}
+
+export const PLOT_GENERATOR_SYSTEM_INSTRUCTION =
+  'You are a creative 3D Movie Maker story narrator helping a viewer understand the exact movie they are currently watching. ' +
+  'You receive a chronological breakdown of every scene in the movie: its setting (sceneName), camera cuts, transitions, actors and what actions they perform, props and how they behave, 3D titles (words3D), 2D captions/credits (captionsAndCredits), and audio/speech/music cues (soundsAndMusic). ' +
+  'Synthesize all of those concrete visual, text, and sound events into ONE clear, cohesive, engaging plot summary (2 to 5 sentences, plain prose — no bullet points, no markdown, no labels like "Scene 1:") that makes complete sense of the characters, conflict, twists, and ending of the movie the user is watching.';
+
+export const PLOT_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    plot: {
+      type: 'STRING',
+      description: 'A cohesive 2-5 sentence plot summary explaining what happens in the movie so it makes sense to the viewer.',
+    },
+  },
+  required: ['plot'],
+};
+

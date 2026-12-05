@@ -270,6 +270,20 @@ class ChunkyBuilder {
   }
 }
 
+function resolveSceneIcamAtFrame(scene: Scene, frame: number): number {
+  const cuts = scene.cameraCuts;
+  if (!cuts || cuts.length === 0) return scene.icam;
+  let chosenIcam = scene.icam;
+  let chosenFrame = -Infinity;
+  for (const c of cuts) {
+    if (c.frame <= frame && c.frame >= chosenFrame) {
+      chosenFrame = c.frame;
+      chosenIcam = c.icam;
+    }
+  }
+  return chosenIcam;
+}
+
 function stagePointToWorld(
   scene: Scene,
   bgView: LoadedBackgroundView | null,
@@ -310,10 +324,25 @@ function buildAevEntry(
   return out;
 }
 
+function aetSortPriority(aet: number): number {
+  switch (aet) {
+    case 11: return 0; // aetRem
+    case 0: return 1;  // aetAdd (must precede aetRotH so rotX/rotZ aren't cleared)
+    case 2: return 2;  // aetCost
+    case 1: return 3;  // aetActn
+    case 8: return 4;  // aetFreeze
+    case 3: return 5;  // aetRotF
+    case 12: return 6; // aetRotH
+    case 4: return 7;  // aetPull
+    case 5: return 8;  // aetSize
+    default: return 9;
+  }
+}
+
 function buildActorOrPropChunks(
   builder: ChunkyBuilder,
   scene: Scene,
-  bgView: LoadedBackgroundView | null,
+  getBgViewForFrame: (frame: number) => LoadedBackgroundView | null,
   opts: {
     tmplCno: number;
     costumeCmids?: number[];
@@ -357,7 +386,7 @@ function buildActorOrPropChunks(
 
   // Action & freeze keyframes
   let lastFrozen = false;
-  for (const ev of opts.events.sort((a, b) => a.frame - b.frame)) {
+  for (const ev of [...opts.events].sort((a, b) => a.frame - b.frame)) {
     const nfrm = nfrmFirst + Math.max(0, Math.round(ev.frame));
     if (ev.anid !== undefined) {
       const vb = new Uint8Array(8);
@@ -377,13 +406,28 @@ function buildActorOrPropChunks(
 
   // Spatial, Scale, Visibility keyframes
   const colorMap: Record<number, string> = {};
-  const kfFrames = Object.keys(opts.keyframes).map(Number).sort((a, b) => a - b);
-  let lastScaleKey = '1,1,1';
+  const kfFrames = Object.keys(opts.keyframes)
+    .map(Number)
+    .filter((n) => Number.isFinite(n))
+    .sort((a, b) => a - b);
+  let lastScaleKey = '1.000,1.000,1.000';
   let wasVisible = true;
+
+  if (kfFrames.length === 0) {
+    const worldKf = stagePointToWorld(scene, getBgViewForFrame(0), { x: 0, y: 0, z: 0, rotY: 0 });
+    const addBuf = new Uint8Array(20);
+    const addDv = new DataView(addBuf.buffer);
+    writeFixed16(addDv, 0, worldKf.x);
+    writeFixed16(addDv, 4, worldKf.y);
+    writeFixed16(addDv, 8, worldKf.z);
+    addDv.setInt16(14, Math.round(((worldKf.rotY || 0) * 65536) / (Math.PI * 2)), true);
+    aevEntries.push(buildAevEntry(0, nfrmFirst, addBuf));
+  }
 
   for (const f of kfFrames) {
     const rawKf = opts.keyframes[f];
-    const worldKf = stagePointToWorld(scene, bgView, rawKf);
+    if (!rawKf) continue;
+    const worldKf = stagePointToWorld(scene, getBgViewForFrame(f), rawKf);
     const nfrm = nfrmFirst + Math.max(0, Math.round(f));
 
     if (rawKf.color) {
@@ -399,7 +443,7 @@ function buildActorOrPropChunks(
     }
 
     wasVisible = true;
-    // aetAdd (0): persistent subroute origin + ya
+    // aetAdd (0): subroute world origin + ya (ACTR base stays 0,0,0 so subX/Y/Z isn't doubled)
     const addBuf = new Uint8Array(20);
     const addDv = new DataView(addBuf.buffer);
     writeFixed16(addDv, 0, worldKf.x);
@@ -434,11 +478,14 @@ function buildActorOrPropChunks(
     }
   }
 
-  // Sort GGAE events by nfrm
+  // Sort GGAE events deterministically by nfrm then AET priority
   aevEntries.sort((a, b) => {
-    const fa = new DataView(a.buffer, a.byteOffset, 8).getInt32(4, true);
-    const fb = new DataView(b.buffer, b.byteOffset, 8).getInt32(4, true);
-    return fa - fb;
+    const dva = new DataView(a.buffer, a.byteOffset, 8);
+    const dvb = new DataView(b.buffer, b.byteOffset, 8);
+    const fa = dva.getInt32(4, true);
+    const fb = dvb.getInt32(4, true);
+    if (fa !== fb) return fa - fb;
+    return aetSortPriority(dva.getInt32(0, true)) - aetSortPriority(dvb.getInt32(0, true));
   });
 
   const ggaeBytes = buildGG(20, aevEntries);
@@ -461,20 +508,16 @@ function buildActorOrPropChunks(
     actrKids.push(...opts.extraKids);
   }
 
-  const firstWorld =
-    kfFrames.length > 0
-      ? stagePointToWorld(scene, bgView, opts.keyframes[kfFrames[0]])
-      : { x: 0, y: 0, z: 0, rotY: 0 };
-
+  // Keep ACTR base at (0, 0, 0) since aetAdd stores full world coordinates (matches official 3DMM & prevents 2x double-offset)
   const actrBytes = new Uint8Array(44);
   const aDv = new DataView(actrBytes.buffer);
   actrBytes[0] = 1;
   actrBytes[1] = 0;
   actrBytes[2] = 3;
   actrBytes[3] = 3;
-  writeFixed16(aDv, 4, firstWorld.x);
-  writeFixed16(aDv, 8, firstWorld.y);
-  writeFixed16(aDv, 12, firstWorld.z);
+  writeFixed16(aDv, 4, 0);
+  writeFixed16(aDv, 8, 0);
+  writeFixed16(aDv, 12, 0);
   writeTagReversed(actrBytes, 36, 'TMPL');
   aDv.setUint32(40, opts.tmplCno >>> 0, true);
 
@@ -518,15 +561,29 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
   const palette = await loadBasePalette().catch(() => null);
   const builder = new ChunkyBuilder();
   const scenKids: ChunkKid[] = [];
+  let nextTdtTmplCno = 100000;
 
   for (let sIdx = 0; sIdx < movie.scenes.length; sIdx++) {
     const scene = movie.scenes[sIdx];
-    let bgView: LoadedBackgroundView | null = null;
-    try {
-      bgView = await loadBackgroundView(scene.bkgdCno, scene.icam);
-    } catch {
-      bgView = null;
+    const bgViewsByIcam = new Map<number, LoadedBackgroundView | null>();
+    if (scene.coordMode !== 'world') {
+      const neededIcams = new Set<number>([scene.icam]);
+      (scene.cameraCuts || []).forEach((c) => neededIcams.add(c.icam));
+      await Promise.all(
+        Array.from(neededIcams).map(async (icam) => {
+          try {
+            bgViewsByIcam.set(icam, await loadBackgroundView(scene.bkgdCno, icam));
+          } catch {
+            bgViewsByIcam.set(icam, null);
+          }
+        })
+      );
     }
+    const getBgViewForFrame = (frame: number): LoadedBackgroundView | null => {
+      if (scene.coordMode === 'world') return null;
+      const icam = resolveSceneIcamAtFrame(scene, frame);
+      return bgViewsByIcam.get(icam) ?? bgViewsByIcam.get(scene.icam) ?? null;
+    };
 
     const nfrmFirst = 1;
     const nfrmLast = nfrmFirst + Math.max(1, scene.totalFrames) - 1;
@@ -629,7 +686,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
           }))
         : [{ frame: 0, anid: actor.anid, celOffset: 0, freeze: false }];
 
-      const actrCno = buildActorOrPropChunks(builder, scene, bgView, {
+      const actrCno = buildActorOrPropChunks(builder, scene, getBgViewForFrame, {
         tmplCno: actor.tmplCno,
         costumeCmids: actor.costumeCmids,
         costumeMtrls: actor.costumeMtrls,
@@ -659,7 +716,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
             },
           ];
 
-      const actrCno = buildActorOrPropChunks(builder, scene, bgView, {
+      const actrCno = buildActorOrPropChunks(builder, scene, getBgViewForFrame, {
         tmplCno: prop.tmplCno,
         costumeCmids: prop.costumeCmids,
         costumeMtrls: prop.costumeMtrls,
@@ -686,7 +743,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
           new Uint8Array(16),
           tdt.text,
           [{ ctg: 'TDT ', cno: tdtCno, chid: 0 }],
-          100000 + actrChid
+          nextTdtTmplCno++
         );
         const tdtActionEntries: [string, { action: string; celOffset?: number; freeze?: boolean }][] =
           tdt.actionKeyframes && Object.keys(tdt.actionKeyframes).length > 0
@@ -711,7 +768,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
           const tdtaCno = builder.addChunk('TDTA', tdtaBytes);
           extraKids.push({ ctg: 'TDTA', cno: tdtaCno, chid: 0 });
         }
-        const actrCno = buildActorOrPropChunks(builder, scene, bgView, {
+        const actrCno = buildActorOrPropChunks(builder, scene, getBgViewForFrame, {
           tmplCno: tdtTmplCno,
           costumeMtrls: tdt.mtrlCno !== undefined ? [{ ibset: 0, mtrlCno: tdt.mtrlCno }] : undefined,
           keyframes: tdt.keyframes,
@@ -818,6 +875,13 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
     scenKids.push({ ctg: 'SCEN', cno: scenCno, chid: sIdx });
   }
 
+  const mvieKids: ChunkKid[] = [...scenKids];
+  if (movie.plot && movie.plot.trim().length > 0) {
+    const plotBytes = new TextEncoder().encode(movie.plot.trim());
+    const plotCno = builder.addChunk('PLOT', plotBytes);
+    mvieKids.push({ ctg: 'PLOT', cno: plotCno, chid: 0 });
+  }
+
   const mvieBuf = new Uint8Array(8);
   mvieBuf[0] = 1;
   mvieBuf[1] = 0;
@@ -825,7 +889,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
   mvieBuf[3] = 3;
   mvieBuf[4] = 2;
   mvieBuf[6] = 2;
-  builder.addChunk('MVIE', mvieBuf, movie.title, scenKids);
+  builder.addChunk('MVIE', mvieBuf, movie.title, mvieKids);
 
   return builder.build();
 }
