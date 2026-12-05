@@ -560,6 +560,9 @@ export interface MoviePlotDigest {
   scenes: Array<{
     sceneNumber: number;
     sceneName: string;
+    settingDescription?: string;
+    activeBackdrops?: string[];
+    backdropSummary?: string;
     durationSeconds: number;
     transition?: string;
     coordSystem?: string;
@@ -567,6 +570,7 @@ export interface MoviePlotDigest {
     cameraCuts?: Array<{
       frame: number;
       viewIndex: number;
+      environment?: string;
     }>;
     actors: Array<{
       name: string;
@@ -594,8 +598,10 @@ export interface MoviePlotDigest {
       pathWaypoints?: PlotSpatialPoint[];
       actionTimeline?: Array<{ frame: number; action: string }>;
       scaleSummary?: string;
+      color?: string;
     }>;
     words3D: string[];
+    visual3dEffects?: string[];
     words3DDetails?: Array<{
       text: string;
       actions: string[];
@@ -622,21 +628,21 @@ export interface MoviePlotDigest {
 }
 
 export const PLOT_GENERATOR_SYSTEM_INSTRUCTION =
-  'You are a creative 3D Movie Maker story narrator helping a viewer understand the exact movie they are currently watching. ' +
-  'You receive a chronological breakdown of every scene in the movie: its setting (sceneName), camera cuts, transitions, actors with their actions, exact positions and movement paths (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), props with their actions, sizes, positions and movements (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), 3D titles with their positions and movements (words3D / words3DDetails), spatialInteractions (who starts next to, approaches, passes near, flies/drops near, or moves away from whom/what), ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits and onscreen2dText), any detected castAliases, and audio/speech/music cues (soundsAndMusic). ' +
-  'CRITICAL RULES FOR SPATIAL POSITIONS, MOVEMENTS, 2D TEXT & ACTOR ALIASES: ' +
-  '1) Use the exact spatial positions and movements of actors, props, and 3D words (startPosition, endPosition, pathWaypoints, movementSummary, and spatialInteractions) so your plot accurately reflects WHERE things are placed and WHERE characters or objects travel, approach, collide, rise, fall, appear, or exit in each scene (do NOT invent random movements that contradict the coordinates!). ' +
-  '2) Carefully read EVERY word of the onscreen 2D text (captionsAndCredits / onscreen2dText), including dialogue captions, narration cards, title cards, signs, and opening or closing credits—this text often contains the main story and dialogue. ' +
-  '3) Check castAliases AND scan all credits and 2D/3D text for any line or title giving an actor an alias or character name (for example "Michael-Owtzain", "Michael - Owtzain", "Michael: Owtzain", "Michael as Owtzain", "Sasha ... as Rover", "Charlie - Venus Pilot #1", or "Starring: Sprog"). ' +
-  '4) Whenever credits or onscreen text assign an actor a character alias or role name, ALWAYS use that alias/character name (for instance, call him "Owtzain" instead of "Michael", or "Rover" instead of "Sasha the Dog") consistently throughout your plot summary! Only fall back to the default 3DMM actor name if no alias appears in the credits or onscreen text. ' +
-  'Synthesize all of those concrete visual, spatial/movement, 2D/3D text, and sound events into ONE clear, cohesive, engaging plot summary (2 to 5 sentences, plain prose — no bullet points, no markdown, no labels like "Scene 1:") that makes complete sense of the characters, conflict, twists, and ending of the movie the user is watching.';
+  'You are a creative yet strictly factual 3D Movie Maker story narrator helping a viewer understand the EXACT movie they are currently watching. ' +
+  'You receive a chronological breakdown of every scene in the movie: settingDescription & sceneName, activeBackdrops / backdropSummary, cameraCuts (with frame, viewIndex, and environment), transitions, actors with their actions, camera-aware positions & full movement paths (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), props with their actions, sizes, colors, positions & movements, real 3D titles (words3D / words3DDetails) separated from single-glyph 3D visual FX shapes (visual3dEffects like laser beams or stars), spatialInteractions, ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits / onscreen2dText), castAliases, and tagged audio cues ([SPEECH], [SFX], [MUSIC] with frame numbers in soundsAndMusic). ' +
+  'CRITICAL ACCURACY RULES — FOLLOW EVERY ONE STRICTLY: ' +
+  '1) "GE-Black" CAMERA ANGLES ARE NOT ALL BLACK! "GE-Black" is merely 3DMM\'s name for its 4-backdrop stage, where ONLY ONE angle (viewIndex 0) is Solid Black and the OTHER THREE angles are NON-BLACK: viewIndex 1 = Solid White backdrop/studio, viewIndex 2 = Bright Blue Sky & clouds, viewIndex 3 = Outer Space Starfield. Always read each scene\'s activeBackdrops, backdropSummary, and cameraCuts[].environment! NEVER call a scene "black" or "in darkness" when its active viewIndex is 1 (White), 2 (Blue Sky), or 3 (Outer Space Starfield), and recognize brief 1–2 frame cuts to viewIndex 1 (Solid White) during space/action scenes as bright flashes/explosions/laser impacts rather than separate rooms! ' +
+  '2) NEVER HALLUCINATE OR INVENT EVENTS: Every character, location, prop, dialogue beat, and plot twist in your summary MUST be directly grounded in the actual scenes, actions, positions/movements, props, 2D captions/credits, 3D titles, and [SPEECH]/[SFX]/[MUSIC] cues provided. Do NOT make up backstory, unshown dialogue, or fake black backgrounds. ' +
+  '3) RESPECT EXACT POSITIONS, PATHS & INTERACTIONS: Use movementSummary, startPosition, endPosition, pathWaypoints, and spatialInteractions so your plot reflects WHERE characters and objects start, travel (including out-and-back sweeps or escapes), meet, chase, rise, fall, appear, or vanish. ' +
+  '4) READ ALL DIALOGUE, 2D TEXT & CAST ALIASES: Read EVERY line of captionsAndCredits / onscreen2dText AND every [SPEECH] line in soundsAndMusic (dialogue and story cards often reveal the core plot!). Treat visual3dEffects (like repeated "I", "|", "_", "*") as visual beams/rods/stars rather than spoken words. Check castAliases AND credits/2D/3D text for character role names (e.g. "Michael - Owtzain", "Sasha ... as Rover", "Charlie Venus Pilot #1", "Lead Explorer Bino") and consistently refer to actors by their character alias/role name when given! ' +
+  'Write ONE cohesive, engaging, completely accurate plot summary in plain prose (no bullet points, no markdown, no "Scene 1:" labels): 2–4 sentences for short 1–3 scene movies, or 4–7 sentences for longer multi-scene movies so all key plot beats and the true ending/twist are clearly explained.';
 
 export const PLOT_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
     plot: {
       type: 'STRING',
-      description: 'A cohesive 2-5 sentence plot summary explaining what happens in the movie so it makes sense to the viewer.',
+      description: 'A cohesive, strictly accurate plot summary (2-4 sentences for short movies, 4-7 sentences for longer multi-scene movies) grounded in the actual camera backdrops, movements, 2D/3D text, speech, and SFX.',
     },
   },
   required: ['plot'],

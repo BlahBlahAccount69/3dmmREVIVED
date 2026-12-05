@@ -1981,15 +1981,186 @@ function describeFacingYaw(rotY: number): string {
 
 function describeStagePlacement(x: number, y: number, z: number, stageAligned: boolean): string {
   if (!stageAligned) {
-    const height = y >= 4 ? `elevated(y=${roundCoord(y)})` : y <= -1.5 ? `low(y=${roundCoord(y)})` : 'ground';
+    const height =
+      y >= 4 ? `elevated(y=${roundCoord(y)})` : y <= -25 ? `deep below(y=${roundCoord(y)})` : y <= -1.5 ? `lower level(y=${roundCoord(y)})` : 'ground';
     return `world(${roundCoord(x)}, ${roundCoord(y)}, ${roundCoord(z)}) ${height}`;
   }
   const lr =
     x <= -6 ? 'far left' : x < -1.8 ? 'left' : x >= 6 ? 'far right' : x > 1.8 ? 'right' : 'center';
-  const depth = z >= 3 ? 'foreground' : z <= -3 ? 'background' : 'midground';
+  const depth =
+    z >= 3 ? 'foreground' : z <= -22 ? 'distant background' : z <= -3 ? 'background' : 'midground';
   const vert =
-    y >= 6 ? 'high in air' : y >= 1.5 ? 'elevated' : y <= -1.2 ? 'below ground' : 'ground';
+    y >= 6 ? 'high in air' : y >= 1.5 ? 'elevated' : y <= -25 ? 'deep below' : y <= -1.2 ? 'lower level' : 'ground';
   return `${lr} ${depth} (${vert})`;
+}
+
+const SCENE_SETTING_DESCRIPTIONS: Array<{ match: RegExp; bkgdCno: number; desc: string }> = [
+  { match: /^my[-_ ]?street/i, bkgdCno: 0, desc: 'Misty City Street (urban sidewalk, lampposts, buildings)' },
+  { match: /^my[-_ ]?mall/i, bkgdCno: 1, desc: 'Shopping Mall Interior (shops, atrium, upper/lower walkways)' },
+  { match: /^my[-_ ]?rest/i, bkgdCno: 2, desc: 'Restaurant Interior (dining tables, counter, kitchen doorway)' },
+  { match: /^ad[-_ ]?landscape/i, bkgdCno: 3, desc: 'Outdoor Jungle / Park Landscape (trees, hills, open sky)' },
+  { match: /^ad[-_ ]?hut/i, bkgdCno: 4, desc: 'Jungle Hut Interior (wooden walls, doorway, rustic room)' },
+  { match: /^ad[-_ ]?cave/i, bkgdCno: 5, desc: 'Underground Cave / Cavern (rock walls, cavern depths)' },
+  { match: /^hh[-_ ]?exterior/i, bkgdCno: 6, desc: 'Haunted House Exterior (spooky mansion, front yard, graveyard path)' },
+  { match: /^hh[-_ ]?interior/i, bkgdCno: 7, desc: 'Haunted House Interior (spooky mansion foyer, staircase, doors)' },
+  { match: /^hh[-_ ]?dining/i, bkgdCno: 8, desc: 'Haunted House Dining Room (long banquet table, candles, portraits)' },
+  { match: /^hh[-_ ]?lab/i, bkgdCno: 9, desc: 'Mad Scientist Laboratory (vats, coils, glowing lab machinery)' },
+  { match: /^ad[-_ ]?airplane/i, bkgdCno: 10, desc: 'Airplane (passenger cabin interior & mid-flight sky exterior depending on camera)' },
+  {
+    match: /^ge[-_ ]?black/i,
+    bkgdCno: 11,
+    desc: '4-Backdrop Blank Stage ("GE-Black" — ONLY viewIndex 0 is black; views 1, 2, 3 are NON-BLACK: 1=Solid White, 2=Bright Blue Sky, 3=Outer Space Starfield)',
+  },
+];
+
+const GE_BLACK_VIEW_INFO: Record<number, { label: string; shortLabel: string; isBlack: boolean }> = {
+  0: { label: 'Solid Black backdrop (the ONLY black view)', shortLabel: 'Solid Black backdrop', isBlack: true },
+  1: { label: 'Solid White backdrop / studio (NON-BLACK)', shortLabel: 'Solid White backdrop (NON-BLACK)', isBlack: false },
+  2: { label: 'Bright Blue Sky & clouds backdrop (NON-BLACK)', shortLabel: 'Bright Blue Sky backdrop (NON-BLACK)', isBlack: false },
+  3: { label: 'Outer Space Starfield backdrop (NON-BLACK)', shortLabel: 'Outer Space Starfield backdrop (NON-BLACK)', isBlack: false },
+};
+
+function describeSceneSetting(sceneName: string, bkgdCno: number): { isGeBlack: boolean; settingDescription: string } {
+  const clean = (sceneName || '').replace(/\s+Background$/i, '').trim();
+  const isGeBlack = bkgdCno === 11 || /^ge[-_ ]?black/i.test(clean);
+  const found =
+    SCENE_SETTING_DESCRIPTIONS.find((d) => d.match.test(clean)) ||
+    SCENE_SETTING_DESCRIPTIONS.find((d) => d.bkgdCno === bkgdCno);
+  return {
+    isGeBlack,
+    settingDescription: found ? found.desc : clean || `Scene #${bkgdCno}`,
+  };
+}
+
+function buildEffectiveCameraCuts(sc: Scene): Array<{ frame: number; icam: number }> {
+  const raw = Array.isArray(sc.cameraCuts)
+    ? [...sc.cameraCuts]
+        .filter((c) => c && Number.isFinite(c.frame) && Number.isFinite(c.icam))
+        .map((c) => ({ frame: Math.max(0, Math.round(c.frame)), icam: Math.max(0, Math.round(c.icam)) }))
+        .sort((a, b) => a.frame - b.frame)
+    : [];
+  const baseIcam = Math.max(0, Math.round(sc.icam ?? 0));
+  if (raw.length === 0) {
+    return [{ frame: 0, icam: baseIcam }];
+  }
+  if (raw[0].frame > 0) {
+    return [{ frame: 0, icam: baseIcam }, ...raw];
+  }
+  return raw;
+}
+
+function summarizeGeBlackBackdrops(cuts: Array<{ frame: number; icam: number }>): {
+  activeBackdrops: string[];
+  backdropSummary: string;
+} {
+  const uniqueOrder: number[] = [];
+  const counts = new Map<number, number>();
+  const shortFlashViews = new Set<number>();
+
+  for (let i = 0; i < cuts.length; i++) {
+    const v = cuts[i].icam;
+    if (!uniqueOrder.includes(v)) uniqueOrder.push(v);
+    counts.set(v, (counts.get(v) || 0) + 1);
+    if (i > 0 && i + 1 < cuts.length) {
+      const dur = cuts[i + 1].frame - cuts[i].frame;
+      if (dur <= 2 && cuts[i - 1].icam === cuts[i + 1].icam && v === 1) {
+        shortFlashViews.add(v);
+      }
+    }
+  }
+
+  const activeBackdrops = uniqueOrder.map((v) => {
+    const info = GE_BLACK_VIEW_INFO[v];
+    if (!info) return `Custom/Unknown viewIndex ${v}`;
+    return `${info.shortLabel} [viewIndex ${v}]`;
+  });
+
+  if (uniqueOrder.length === 1) {
+    const v = uniqueOrder[0];
+    const info = GE_BLACK_VIEW_INFO[v];
+    return {
+      activeBackdrops,
+      backdropSummary: info
+        ? `Plays 100% against ${info.shortLabel} (viewIndex ${v}) — ${info.isBlack ? 'this IS the 1 black view' : 'NOT a black background!'}`
+        : `Uses GE-Black viewIndex ${v}`,
+    };
+  }
+
+  const primaryView = Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? uniqueOrder[0];
+  const primaryLabel = GE_BLACK_VIEW_INFO[primaryView]?.shortLabel || `viewIndex ${primaryView}`;
+  const hasFlashWhite = shortFlashViews.has(1) && primaryView !== 1;
+  const seqLabels = uniqueOrder
+    .map((v) => GE_BLACK_VIEW_INFO[v]?.shortLabel || `viewIndex ${v}`)
+    .join(' -> ');
+
+  const backdropSummary = hasFlashWhite
+    ? `Primary setting is ${primaryLabel} (viewIndex ${primaryView}), with brief 1–2 frame cuts to Solid White (viewIndex 1, NON-BLACK) acting as bright explosion/laser flashes`
+    : `Switches backdrops across ${seqLabels} (remember: views 1=White, 2=Blue Sky, 3=Outer Space Starfield are NON-BLACK; only view 0 is black)`;
+
+  return { activeBackdrops, backdropSummary };
+}
+
+function isVisualFxSingleGlyph(text: string): boolean {
+  const t = text.trim();
+  if (!t || t.length > 2) return false;
+  // Single non-alphanumeric symbols or repeated single-letter bar/beam glyphs like "I", "|", "_", "*"
+  if (/^[|_*•.\-+~=/\\]+$/.test(t)) return true;
+  if (t === 'I' || t === 'l' || t === 'O') return true;
+  return false;
+}
+
+function formatSceneAudiosForPlot(audios: ImportedAudioCue[]): string[] {
+  const result: string[] = [];
+  const sfxGroups = new Map<string, { label: string; frames: number[] }>();
+
+  const sorted = [...(audios || [])]
+    .filter((a) => a && !a.isStopper)
+    .sort((a, b) => (a.frame ?? 0) - (b.frame ?? 0));
+
+  for (const aud of sorted) {
+    const frame = Math.max(0, Math.round(aud.frame ?? 0));
+    const cat =
+      aud.category === 'speech' || aud.category === 'sfx' || aud.category === 'music'
+        ? aud.category
+        : aud.isMidi || aud.midiData
+        ? 'music'
+        : aud.ttsVoice || aud.ttsText
+        ? 'speech'
+        : 'sfx';
+    const rawName = (aud.filename || '').trim();
+    const spoken = (aud.ttsText || '').trim();
+
+    if (cat === 'speech') {
+      const speakerMatch = /^([^:]{1,36}):\s*/.exec(rawName);
+      const speakerPrefix = speakerMatch ? `${speakerMatch[1].trim()}: ` : '';
+      const lineText = spoken
+        ? `${speakerPrefix}"${spoken}"`
+        : rawName || 'Spoken line';
+      result.push(`[SPEECH @f${frame}] ${lineText}`);
+    } else if (cat === 'music') {
+      const label = rawName || 'Background MIDI';
+      const entry = `[MUSIC @f${frame}] ${label}`;
+      if (!result.includes(entry)) result.push(entry);
+    } else {
+      const label = rawName || 'Sound Effect';
+      const key = label.toLowerCase();
+      const grp = sfxGroups.get(key);
+      if (grp) {
+        grp.frames.push(frame);
+      } else {
+        sfxGroups.set(key, { label, frames: [frame] });
+      }
+    }
+  }
+
+  for (const grp of sfxGroups.values()) {
+    const frameList = grp.frames.slice(0, 6).map((f) => `f${f}`).join(',');
+    const extra = grp.frames.length > 6 ? ',…' : '';
+    const countTag = grp.frames.length > 1 ? ` (x${grp.frames.length})` : '';
+    result.push(`[SFX @${frameList}${extra}${countTag}] ${grp.label}`);
+  }
+
+  return result.slice(0, 32);
 }
 
 function toStageRelativePoint(
@@ -2089,7 +2260,7 @@ function summarizeEntityMotion(params: {
   keyframes: Record<number, KeyframePosition> | undefined;
   actionTimeline: Array<{ frame: number; action: string }>;
   isWorldMode: boolean;
-  baseBgView: LoadedBackgroundView | null;
+  getBgViewAtFrame: (frame: number) => LoadedBackgroundView | null;
 }) {
   const entries = Object.entries(params.keyframes || {})
     .map(([fStr, kf]) => ({ frame: Number(fStr), kf }))
@@ -2117,20 +2288,28 @@ function summarizeEntityMotion(params: {
   const actionFrameSet = new Set(params.actionTimeline.map((a) => a.frame));
 
   const mapped = entries.map((e, idx) => {
-    const conv = toStageRelativePoint(e.kf, params.isWorldMode, params.baseBgView);
+    const activeView = params.isWorldMode ? params.getBgViewAtFrame(e.frame) : null;
+    const conv = toStageRelativePoint(e.kf, params.isWorldMode, activeView);
     const visible = e.kf.visible !== false;
     const prevVisible = idx > 0 ? entries[idx - 1].kf.visible !== false : visible;
     const visChanged = idx > 0 && visible !== prevVisible;
     const actAt = actionFrameSet.has(e.frame) ? actionAtFrame(e.frame) : undefined;
     return {
       frame: e.frame,
+      // Camera-aligned coords for describing screen placement at that frame
       x: conv.x,
       y: conv.y,
       z: conv.z,
       rotY: conv.rotY,
+      // Raw invariant coords for distanceMoved & inter-entity distances across cuts
+      rawX: e.kf.x,
+      rawY: e.kf.y,
+      rawZ: e.kf.z,
+      icam: activeView?.icam,
       visible,
       stageAligned: conv.stageAligned,
       action: actAt || actionAtFrame(e.frame),
+      color: e.kf.color,
       isSpecial: visChanged || actionFrameSet.has(e.frame),
     };
   });
@@ -2142,20 +2321,28 @@ function summarizeEntityMotion(params: {
   const lastVis = visiblePoints[visiblePoints.length - 1] || lastPt;
 
   let pathLength = 0;
-  for (let i = 1; i < visiblePoints.length; i++) {
-    pathLength += Math.hypot(
-      visiblePoints[i].x - visiblePoints[i - 1].x,
-      visiblePoints[i].y - visiblePoints[i - 1].y,
-      visiblePoints[i].z - visiblePoints[i - 1].z
-    );
+  let maxDispFromStart = 0;
+  let peakPt = firstVis;
+  for (let i = 0; i < visiblePoints.length; i++) {
+    const p = visiblePoints[i];
+    if (i > 0) {
+      const prev = visiblePoints[i - 1];
+      pathLength += Math.hypot(p.rawX - prev.rawX, p.rawY - prev.rawY, p.rawZ - prev.rawZ);
+    }
+    const disp = Math.hypot(p.rawX - firstVis.rawX, p.rawY - firstVis.rawY, p.rawZ - firstVis.rawZ);
+    if (disp > maxDispFromStart) {
+      maxDispFromStart = disp;
+      peakPt = p;
+    }
   }
   const directDist = Math.hypot(
-    lastVis.x - firstVis.x,
-    lastVis.y - firstVis.y,
-    lastVis.z - firstVis.z
+    lastVis.rawX - firstVis.rawX,
+    lastVis.rawY - firstVis.rawY,
+    lastVis.rawZ - firstVis.rawZ
   );
   const totalMoved = Math.max(pathLength, directDist);
-  const moves = totalMoved > 0.75;
+  // Ignore slight action root wobble/dance jitter (<1.25u displacement from start)
+  const moves = totalMoved > 0.75 && maxDispFromStart > 1.25;
   const appearsMidScene = mapped[0].visible === false && visiblePoints.length > 0;
   const disappearsMidScene = mapped.some((p, idx) => idx > 0 && p.visible === false);
 
@@ -2174,23 +2361,28 @@ function summarizeEntityMotion(params: {
   const endPosition = toSpatialPoint(lastVis);
   const simplified = simplifyEntityWaypoints(mapped, 7).map(toSpatialPoint);
 
+  const sameCamSpan =
+    !params.isWorldMode || (firstVis.icam !== undefined && firstVis.icam === lastVis.icam);
   const dx = lastVis.x - firstVis.x;
   const dy = lastVis.y - firstVis.y;
   const dz = lastVis.z - firstVis.z;
   const dirParts: string[] = [];
-  if (firstPt.stageAligned) {
+  if (sameCamSpan && firstVis.stageAligned) {
     if (Math.abs(dx) > 1.2) dirParts.push(dx > 0 ? 'right' : 'left');
     if (Math.abs(dz) > 1.2) dirParts.push(dz > 0 ? 'toward camera' : 'into background');
     if (Math.abs(dy) > 1.0) dirParts.push(dy > 0 ? `up +${roundCoord(dy)}` : `down ${roundCoord(dy)}`);
   } else {
-    if (Math.abs(dx) > 1.2) dirParts.push(`dx=${dx > 0 ? '+' : ''}${roundCoord(dx)}`);
-    if (Math.abs(dy) > 1.0) dirParts.push(`dy=${dy > 0 ? '+' : ''}${roundCoord(dy)}`);
-    if (Math.abs(dz) > 1.2) dirParts.push(`dz=${dz > 0 ? '+' : ''}${roundCoord(dz)}`);
+    const wdy = lastVis.rawY - firstVis.rawY;
+    if (Math.abs(wdy) > 1.0) dirParts.push(wdy > 0 ? `up +${roundCoord(wdy)}` : `down ${roundCoord(wdy)}`);
   }
 
   let movementSummary: string;
   if (!moves) {
     movementSummary = `stays at ${startPosition.place} (${startPosition.x}, ${startPosition.y}, ${startPosition.z}), facing ${startPosition.facing}`;
+  } else if (directDist < totalMoved * 0.45 && maxDispFromStart > 2.0 && peakPt !== firstVis && peakPt !== lastVis) {
+    const peakPos = toSpatialPoint(peakPt);
+    const endVerb = directDist <= 12 ? 'then returns near' : 'then finishes at';
+    movementSummary = `moves ${roundCoord(totalMoved)} units in a path/loop: starts at ${startPosition.place} (${startPosition.x}, ${startPosition.y}, ${startPosition.z}) at f${firstVis.frame}, reaches ${peakPos.place} (${peakPos.x}, ${peakPos.y}, ${peakPos.z}) at f${peakPt.frame}, ${endVerb} ${endPosition.place} (${endPosition.x}, ${endPosition.y}, ${endPosition.z}) at f${lastVis.frame}`;
   } else {
     const dirLabel = dirParts.length > 0 ? ` (${dirParts.join(', ')})` : '';
     movementSummary = `moves ${roundCoord(totalMoved)} units${dirLabel}: from ${startPosition.place} (${startPosition.x}, ${startPosition.y}, ${startPosition.z}) at f${firstVis.frame} to ${endPosition.place} (${endPosition.x}, ${endPosition.y}, ${endPosition.z}) at f${lastVis.frame}`;
@@ -2218,6 +2410,8 @@ function summarizeEntityMotion(params: {
       ? `small (down to ${roundCoord(minScale)}x)`
       : undefined;
 
+  const firstColor = mapped.find((p) => Boolean(p.color))?.color;
+
   return {
     moves,
     appearsMidScene,
@@ -2228,7 +2422,14 @@ function summarizeEntityMotion(params: {
     movementSummary,
     pathWaypoints: simplified.length > 1 ? simplified : undefined,
     scaleSummary,
-    rawSeries: visiblePoints.map((p) => ({ frame: p.frame, x: p.x, y: p.y, z: p.z, visible: p.visible })),
+    color: firstColor,
+    rawSeries: visiblePoints.map((p) => ({
+      frame: p.frame,
+      x: p.rawX,
+      y: p.rawY,
+      z: p.rawZ,
+      visible: p.visible,
+    })),
   };
 }
 
@@ -2244,9 +2445,24 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
     ...(castAliases.length > 0 ? { castAliases } : {}),
     scenes: movie.scenes.map((sc, sIdx) => {
       const isWorldMode = sc.coordMode === 'world';
-      const firstCutIcam = sc.cameraCuts?.[0]?.icam ?? sc.icam ?? 0;
-      const baseBgView = isWorldMode ? getCachedBackgroundView(sc.bkgdCno, firstCutIcam) : null;
-      const stageAligned = !isWorldMode || Boolean(baseBgView);
+      const effectiveCuts = buildEffectiveCameraCuts(sc);
+      const { isGeBlack, settingDescription } = describeSceneSetting(sc.sceneName || '', sc.bkgdCno);
+
+      const getBgViewAtFrame = (frame: number): LoadedBackgroundView | null => {
+        if (!isWorldMode) return null;
+        let activeIcam = effectiveCuts[0]?.icam ?? sc.icam ?? 0;
+        for (const c of effectiveCuts) {
+          if (c.frame <= frame) activeIcam = c.icam;
+          else break;
+        }
+        return (
+          getCachedBackgroundView(sc.bkgdCno, activeIcam) ||
+          getCachedBackgroundView(sc.bkgdCno, sc.icam ?? 0)
+        );
+      };
+
+      const stageAligned = !isWorldMode || Boolean(getBgViewAtFrame(0));
+      const geBlackInfo = isGeBlack ? summarizeGeBlackBackdrops(effectiveCuts) : null;
 
       interface SceneEntityPosTracker {
         label: string;
@@ -2275,7 +2491,7 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
           keyframes: a.keyframes,
           actionTimeline: timeline,
           isWorldMode,
-          baseBgView,
+          getBgViewAtFrame,
         });
 
         const resolvedAlias = aliasByActor.get((a.name || '').trim().toLowerCase());
@@ -2320,7 +2536,7 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
           keyframes: p.keyframes,
           actionTimeline: timeline,
           isWorldMode,
-          baseBgView,
+          getBgViewAtFrame,
         });
         if (motion.rawSeries.length > 0) {
           sceneTrackers.push({ label: p.name, series: motion.rawSeries });
@@ -2339,48 +2555,64 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
           ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
           ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 12) } : {}),
           ...(motion.scaleSummary ? { scaleSummary: motion.scaleSummary } : {}),
+          ...(motion.color ? { color: motion.color } : {}),
         };
       });
 
-      const words3D = (sc.tdtTexts || []).map((t) => t.text).filter(Boolean);
-      const words3DDetails = (sc.tdtTexts || [])
-        .filter((t) => Boolean((t.text || '').trim()))
-        .map((t) => {
-          const timeline: Array<{ frame: number; action: string }> = [];
-          const actionsSet: string[] = [];
-          if (t.actionKeyframes && Object.keys(t.actionKeyframes).length > 0) {
-            Object.entries(t.actionKeyframes)
-              .sort(([fa], [fb]) => Number(fa) - Number(fb))
-              .forEach(([fStr, v]) => {
-                const nm = String(v.action || '').trim();
-                if (!nm) return;
-                if (!actionsSet.includes(nm)) actionsSet.push(nm);
-                timeline.push({ frame: Number(fStr), action: nm });
-              });
-          } else if (t.action) {
-            actionsSet.push(String(t.action));
-            timeline.push({ frame: 0, action: String(t.action) });
-          }
-          const motion = summarizeEntityMotion({
-            keyframes: t.keyframes,
-            actionTimeline: timeline,
-            isWorldMode,
-            baseBgView,
-          });
-          return {
-            text: t.text,
-            actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
-            ...(motion.moves ? { moves: true } : {}),
-            ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
-            ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
-            ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
-            ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
-            ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
-            movementSummary: motion.movementSummary,
-            ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
-            ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 10) } : {}),
-          };
+      const allTdtEntities = (sc.tdtTexts || []).filter((t) => Boolean((t.text || '').trim()));
+      const glyphFxCounts = new Map<string, number>();
+      const realWordTdtEntities: typeof allTdtEntities = [];
+      for (const t of allTdtEntities) {
+        const cleanTxt = t.text.trim();
+        if (isVisualFxSingleGlyph(cleanTxt)) {
+          glyphFxCounts.set(cleanTxt, (glyphFxCounts.get(cleanTxt) || 0) + 1);
+        } else {
+          realWordTdtEntities.push(t);
+        }
+      }
+
+      const words3D = realWordTdtEntities.map((t) => t.text);
+      const visual3dEffects = Array.from(glyphFxCounts.entries()).map(
+        ([glyph, cnt]) =>
+          `${cnt > 1 ? `${cnt}x ` : ''}3D visual graphic shape "${glyph}" (used for beams, lasers, bars, rods, or stars rather than spoken words)`
+      );
+
+      const words3DDetails = realWordTdtEntities.map((t) => {
+        const timeline: Array<{ frame: number; action: string }> = [];
+        const actionsSet: string[] = [];
+        if (t.actionKeyframes && Object.keys(t.actionKeyframes).length > 0) {
+          Object.entries(t.actionKeyframes)
+            .sort(([fa], [fb]) => Number(fa) - Number(fb))
+            .forEach(([fStr, v]) => {
+              const nm = String(v.action || '').trim();
+              if (!nm) return;
+              if (!actionsSet.includes(nm)) actionsSet.push(nm);
+              timeline.push({ frame: Number(fStr), action: nm });
+            });
+        } else if (t.action) {
+          actionsSet.push(String(t.action));
+          timeline.push({ frame: 0, action: String(t.action) });
+        }
+        const motion = summarizeEntityMotion({
+          keyframes: t.keyframes,
+          actionTimeline: timeline,
+          isWorldMode,
+          getBgViewAtFrame,
         });
+        return {
+          text: t.text,
+          actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+          ...(motion.moves ? { moves: true } : {}),
+          ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
+          ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
+          ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
+          ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
+          ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
+          movementSummary: motion.movementSummary,
+          ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
+          ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 10) } : {}),
+        };
+      });
 
       // Compute high-signal spatial proximity & approach relationships
       const spatialInteractions: string[] = [];
@@ -2456,26 +2688,35 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         }))
         .filter((tb) => tb.text.length > 0);
       const captionsAndCredits = onscreen2dText.map((tb) => tb.text);
-      const soundsAndMusic = sc.audios
-        .filter((aud) => !aud.isStopper)
-        .map((aud) => aud.filename)
-        .filter(Boolean);
+      const soundsAndMusic = formatSceneAudiosForPlot(sc.audios || []);
 
       return {
         sceneNumber: sIdx + 1,
         sceneName: sc.sceneName || `Scene ${sIdx + 1}`,
+        settingDescription,
+        ...(geBlackInfo
+          ? {
+              activeBackdrops: geBlackInfo.activeBackdrops,
+              backdropSummary: geBlackInfo.backdropSummary,
+            }
+          : {}),
         durationSeconds: Number((Math.max(1, sc.totalFrames) / 6).toFixed(1)),
         transition: sc.transition,
         coordSystem: stageAligned
-          ? 'camera-relative stage (x: -left/+right, y: height above ground, z: -background/+foreground)'
+          ? 'camera-relative stage (x: -left/+right, y: height above floor, z: -background/+foreground)'
           : '3DMM world coordinates',
-        cameraCutsCount: sc.cameraCuts?.length || 1,
-        ...(sc.cameraCuts && sc.cameraCuts.length > 0
-          ? { cameraCuts: sc.cameraCuts.slice(0, 16).map((c) => ({ frame: c.frame, viewIndex: c.icam })) }
-          : {}),
+        cameraCutsCount: effectiveCuts.length,
+        cameraCuts: effectiveCuts.slice(0, 24).map((c) => ({
+          frame: c.frame,
+          viewIndex: c.icam,
+          ...(isGeBlack && GE_BLACK_VIEW_INFO[c.icam]
+            ? { environment: GE_BLACK_VIEW_INFO[c.icam].label }
+            : {}),
+        })),
         actors,
         props,
         words3D,
+        ...(visual3dEffects.length > 0 ? { visual3dEffects } : {}),
         ...(words3DDetails.length > 0 ? { words3DDetails } : {}),
         ...(spatialInteractions.length > 0 ? { spatialInteractions } : {}),
         captionsAndCredits,
@@ -2490,14 +2731,20 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
   if (!movie.scenes || movie.scenes.length === 0) {
     throw new Error('Add at least one scene before generating a plot.');
   }
-  // Ensure camera view basis is warm for imported world-space .3MM scenes so stage positions (left/right/depth/height) resolve accurately
+  // Ensure all referenced camera view bases are warm for imported world-space .3MM scenes so stage positions resolve accurately at every cut
   if (typeof window !== 'undefined') {
     const viewKeys = new Map<string, { bkgdCno: number; icam: number }>();
     for (const sc of movie.scenes) {
       if (sc.coordMode === 'world') {
-        const icam = sc.cameraCuts?.[0]?.icam ?? sc.icam ?? 0;
-        if (!getCachedBackgroundView(sc.bkgdCno, icam)) {
-          viewKeys.set(`${sc.bkgdCno}:${icam}`, { bkgdCno: sc.bkgdCno, icam });
+        const cuts = buildEffectiveCameraCuts(sc);
+        let perSceneCount = 0;
+        for (const c of cuts) {
+          const k = `${sc.bkgdCno}:${c.icam}`;
+          if (!viewKeys.has(k) && !getCachedBackgroundView(sc.bkgdCno, c.icam)) {
+            viewKeys.set(k, { bkgdCno: sc.bkgdCno, icam: c.icam });
+            perSceneCount++;
+            if (perSceneCount >= 12) break;
+          }
         }
       }
     }
@@ -2506,7 +2753,7 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
         Promise.allSettled(
           Array.from(viewKeys.values()).map((v) => loadBackgroundView(v.bkgdCno, v.icam))
         ),
-        new Promise((r) => setTimeout(r, 2500)),
+        new Promise((r) => setTimeout(r, 3000)),
       ]);
     }
   }
@@ -3504,6 +3751,7 @@ export async function generateAiMovie(options: {
         ttsVoice: synth.voice,
         ttsPitch: synth.pitch,
         ttsSpeed: synth.speed,
+        ttsText: text,
       });
     }
 

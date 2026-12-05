@@ -134,6 +134,7 @@ export interface ImportedAudioCue {
   ttsVoice?: string;
   ttsPitch?: number;
   ttsSpeed?: number;
+  ttsText?: string;
   msndCno?: number;
   isStopper?: boolean;
   playlist?: {

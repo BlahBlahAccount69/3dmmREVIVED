@@ -51,7 +51,7 @@ import { ActorPropPanel, isColorablePrimitiveProp } from './components/ActorProp
 import { TimelineBar } from './components/TimelineBar';
 import { AudioImportModal } from './components/AudioImportModal';
 import { assetUrl } from './utils/assetUrl';
-import { BookOpen, FilePlus, Film, FolderOpen, Save, Settings, Sparkles, X } from 'lucide-react';
+import { BookOpen, FilePlus, Film, FolderOpen, RefreshCw, Save, Settings, Sparkles, X } from 'lucide-react';
 
 export default function App() {
   const [restoredWatchedMovie] = useState<Movie | null>(() => loadWatchedMovieFromStorage());
@@ -1971,8 +1971,8 @@ export default function App() {
     }
   };
 
-  const handleAddPlot = async () => {
-    if (isGeneratingPlot || !hasScene || movie.plot) return;
+  const handleAddPlot = async (regenerate = false) => {
+    if (isGeneratingPlot || !hasScene || (movie.plot && !regenerate)) return;
     setIsGeneratingPlot(true);
     setStatusMessage(`Asking Gemini AI to write a cohesive plot for "${movie.title}"...`);
     try {
@@ -2167,13 +2167,24 @@ export default function App() {
               {movie.plot}
             </p>
           </div>
-          <button
-            onClick={() => setShowPlotBanner(false)}
-            aria-label="Hide Plot"
-            className="studio-btn px-1.5 py-0.5 text-[10px] shrink-0"
-          >
-            <X size={11} />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={() => void handleAddPlot(true)}
+              disabled={isGeneratingPlot || isImportingMovie}
+              title="Regenerate AI Plot from current movie"
+              aria-label="Regenerate Plot"
+              className="studio-btn px-1.5 py-0.5 text-[10px] shrink-0 disabled:opacity-45"
+            >
+              <RefreshCw size={11} className={isGeneratingPlot ? 'animate-spin' : ''} />
+            </button>
+            <button
+              onClick={() => setShowPlotBanner(false)}
+              aria-label="Hide Plot"
+              className="studio-btn px-1.5 py-0.5 text-[10px] shrink-0"
+            >
+              <X size={11} />
+            </button>
+          </div>
         </div>
       )}
 
