@@ -402,7 +402,7 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
     );
   };
 
-  const renderColorControls = (id: string, kind: 'actor' | 'prop' | 'tdt') => (
+  const renderColorControls = (id: string, kind: 'prop') => (
     <div className="studio-well p-1.5 flex items-center justify-between gap-2 text-[10px]">
       <span className="font-bold text-amber-200 shrink-0">Color @ f{currentFrame}:</span>
       <div className="flex items-center gap-1.5">
