@@ -12,7 +12,6 @@ import {
   applyActionCelBlendedToRig,
   applyActionCelToRig,
   applyCostumeToRig,
-  applyGroupColorOverride,
   applyObjectShadingMode,
   applyPropActionTransform,
   applyRigColorOverride,
@@ -1826,9 +1825,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     (curScene.tdtTexts || []).forEach((tdt) => {
       const grp = tdtGroupsRef.current.get(tdt.id);
       if (!grp) return;
-      const baseHex = (grp.userData.baseColor as string) || '#f59e0b';
-      const pos = resolveInterpolatedKeyframe(tdt.keyframes, stageFrame, baseHex, interp);
-      applyGroupColorOverride(grp, pos.color);
+      const pos = resolveInterpolatedKeyframe(tdt.keyframes, stageFrame, undefined, interp);
 
       const resolvedTdtAct = resolveTdtActionAtFrame(tdt, stageFrame);
       const localTdtFrame = resolvedTdtAct.freeze

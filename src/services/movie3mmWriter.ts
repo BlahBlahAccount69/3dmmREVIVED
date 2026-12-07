@@ -770,10 +770,15 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
           const tdtaCno = builder.addChunk('TDTA', tdtaBytes);
           extraKids.push({ ctg: 'TDTA', cno: tdtaCno, chid: 0 });
         }
+        const cleanTdtKeyframes: Record<number, KeyframePosition> = {};
+        for (const [kfKey, kfVal] of Object.entries(tdt.keyframes)) {
+          const { color: _dropColor, ...rest } = kfVal;
+          cleanTdtKeyframes[Number(kfKey)] = rest;
+        }
         const actrCno = buildActorOrPropChunks(builder, scene, getBgViewForFrame, {
           tmplCno: tdtTmplCno,
           costumeMtrls: tdt.mtrlCno !== undefined ? [{ ibset: 0, mtrlCno: tdt.mtrlCno }] : undefined,
-          keyframes: tdt.keyframes,
+          keyframes: cleanTdtKeyframes,
           events: tdtEvents,
           extraKids,
         });

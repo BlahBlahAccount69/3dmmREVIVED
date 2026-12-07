@@ -347,6 +347,44 @@ function wavBytesToDataUrlSync(bytes: Uint8Array): string {
   return `data:audio/wav;base64,${bytesToBase64(bytes)}`;
 }
 
+function decodePcmWavSync(
+  ctx: AudioContext,
+  bytes: Uint8Array,
+  dv: DataView,
+  fmtOffset: number,
+  dataOffset: number,
+  dataSize: number
+): AudioBuffer | null {
+  const formatTag = dv.getUint16(fmtOffset, true);
+  if (formatTag !== 1) return null;
+  const channels = Math.max(1, Math.min(2, dv.getUint16(fmtOffset + 2, true)));
+  const sampleRate = Math.max(4000, Math.min(192000, dv.getUint32(fmtOffset + 4, true) || 11025));
+  const bitsPerSample = dv.getUint16(fmtOffset + 14, true);
+  if (bitsPerSample !== 8 && bitsPerSample !== 16) return null;
+  const bytesPerSample = bitsPerSample / 8;
+  const frameSize = channels * bytesPerSample;
+  const numFrames = Math.floor(dataSize / frameSize);
+  if (numFrames <= 0) return null;
+
+  const audioBuffer = ctx.createBuffer(channels, numFrames, sampleRate);
+  for (let ch = 0; ch < channels; ch++) {
+    const chBuf = audioBuffer.getChannelData(ch);
+    let p = dataOffset + ch * bytesPerSample;
+    if (bitsPerSample === 8) {
+      for (let i = 0; i < numFrames; i++) {
+        chBuf[i] = (bytes[p] - 128) / 128;
+        p += frameSize;
+      }
+    } else {
+      for (let i = 0; i < numFrames; i++) {
+        chBuf[i] = dv.getInt16(p, true) / 32768;
+        p += frameSize;
+      }
+    }
+  }
+  return audioBuffer;
+}
+
 /**
  * Decodes Microsoft ADPCM (wFormatTag = 2) or standard 8/16-bit PCM RIFF WAV files
  * from SNDS.3CN / public/3dmm/sound into Web Audio API AudioBuffer.
@@ -385,6 +423,11 @@ function decodeWavBytesToAudioBuffer(
   }
 
   const formatTag = dv.getUint16(fmtOffset, true);
+  if (formatTag === 1 && fmtSize >= 16) {
+    const pcmBuf = decodePcmWavSync(ctx, bytes, dv, fmtOffset, dataOffset, dataSize);
+    if (pcmBuf) return pcmBuf;
+  }
+
   if (formatTag !== 2 || fmtSize < 22) {
     return ctx.decodeAudioData(toArrayBuffer(bytes));
   }
@@ -417,6 +460,15 @@ class Sound3DMMManager {
   private activeSfxSources = new Set<AudioBufferSourceNode>();
   private activeLoopSfxSources = new Set<AudioBufferSourceNode>();
   private activeBlockingVoices = new Map<string, { startedAt: number; expectedEndAt: number }>();
+  private clearAudio = false;
+
+  public setClearAudio(enabled: boolean) {
+    this.clearAudio = Boolean(enabled);
+  }
+
+  public getClearAudio(): boolean {
+    return this.clearAudio;
+  }
 
   public markPendingVoice(id: string, maxWaitMs = 25000) {
     const now = performance.now();
@@ -472,6 +524,49 @@ class Sound3DMMManager {
 
   private getOutputNode(ctx: AudioContext): AudioNode {
     return this.masterGain || ctx.destination;
+  }
+
+  private connectSourceWithClarity(
+    ctx: AudioContext,
+    src: AudioNode,
+    bufferSampleRate: number
+  ) {
+    const out = this.getOutputNode(ctx);
+    if (!this.clearAudio) {
+      src.connect(out);
+      return;
+    }
+
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = 75;
+    highpass.Q.value = 0.707;
+
+    const presence = ctx.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 2450;
+    presence.Q.value = 1.0;
+    presence.gain.value = 3.5;
+
+    const toneFilter = ctx.createBiquadFilter();
+    if (bufferSampleRate > 0 && bufferSampleRate <= 16000) {
+      toneFilter.type = 'lowpass';
+      toneFilter.frequency.value = 4800;
+      toneFilter.Q.value = 0.707;
+    } else {
+      toneFilter.type = 'highshelf';
+      toneFilter.frequency.value = 6500;
+      toneFilter.gain.value = 2.5;
+    }
+
+    const clarityGain = ctx.createGain();
+    clarityGain.gain.value = 1.18;
+
+    src.connect(highpass);
+    highpass.connect(presence);
+    presence.connect(toneFilter);
+    toneFilter.connect(clarityGain);
+    clarityGain.connect(out);
   }
 
   public preloadUiWavs(filenames: string[]) {
@@ -655,6 +750,7 @@ class Sound3DMMManager {
     midiData?: string;
     isMidi: boolean;
     isCustomAudio: boolean;
+    wasUpgradedToClear?: boolean;
     category: 'sfx' | 'speech' | 'music';
     name?: string;
   } | null> {
@@ -686,7 +782,7 @@ class Sound3DMMManager {
     if (!ex) return null;
     return {
       ...ex,
-      isCustomAudio: false,
+      isCustomAudio: Boolean(ex.wasUpgradedToClear),
       category: item.category || ex.category,
     };
   }
@@ -722,6 +818,7 @@ class Sound3DMMManager {
     isMidi: boolean;
     category: 'sfx' | 'speech' | 'music';
     isEmbeddedInMovie: boolean;
+    wasUpgradedToClear?: boolean;
     name?: string;
   } | null> {
     try {
@@ -764,7 +861,15 @@ class Sound3DMMManager {
       const waveKid = archive.findKid(msndMeta, 'WAVE');
       if (waveKid) {
         const raw = await archive.readChunk('WAVE', waveKid.cno);
-        const audioData = wavBytesToDataUrlSync(raw);
+        let audioData: string;
+        let wasUpgradedToClear = false;
+        if (this.clearAudio) {
+          const upgraded = await this.upgradeWavBytesToClearDataUrl(raw, 180.0);
+          audioData = upgraded.audioData;
+          wasUpgradedToClear = upgraded.upgraded;
+        } else {
+          audioData = wavBytesToDataUrlSync(raw);
+        }
         const category: 'sfx' | 'speech' | 'music' =
           sty === 2 ? 'sfx' : sty === 4 ? 'music' : 'speech';
         return {
@@ -772,6 +877,7 @@ class Sound3DMMManager {
           isMidi: false,
           category,
           isEmbeddedInMovie,
+          wasUpgradedToClear,
           name: msndMeta.name,
         };
       }
@@ -852,7 +958,7 @@ class Sound3DMMManager {
         const src = ctx.createBufferSource();
         src.buffer = buf;
         src.loop = Boolean(loop);
-        src.connect(this.getOutputNode(ctx));
+        this.connectSourceWithClarity(ctx, src, buf.sampleRate);
         this.activeSfxSources.add(src);
         if (loop) this.activeLoopSfxSources.add(src);
         src.onended = () => {
@@ -943,7 +1049,7 @@ class Sound3DMMManager {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.loop = Boolean(loop);
-      src.connect(this.getOutputNode(ctx));
+      this.connectSourceWithClarity(ctx, src, buf.sampleRate);
       this.activeSfxSources.add(src);
       if (loop) this.activeLoopSfxSources.add(src);
       if (blockingVoice) {
@@ -991,13 +1097,19 @@ class Sound3DMMManager {
   }
 
   /**
-   * Decodes and formats any audio Blob (recorded voice or uploaded clip) to authentic
-   * 11,025 Hz Mono 8-bit -> Microsoft ADPCM RIFF WAV DataURL matching original 3DMM MSND chunks.
+   * Decodes and formats any audio Blob (recorded voice or uploaded clip).
+   * When clearAudio is ON: encodes to clear 44,100 Hz 16-bit PCM WAV with DC/rumble cleanup.
+   * When clearAudio is OFF (default): encodes to authentic 11,025 Hz Mono 8-bit / Microsoft ADPCM RIFF WAV.
    */
   public async bitcrushAudioBlob(blob: Blob, maxSeconds = 30.0): Promise<string> {
     const ctx = this.ensureCtx();
     const arrayBuffer = await blob.arrayBuffer();
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+
+    if (this.clearAudio) {
+      const clearWavBlob = await encodeClearAudioBufferToWav(audioBuffer, maxSeconds);
+      return blobToBase64(clearWavBlob);
+    }
 
     // Authentic 3DMM format from SRC/ENGINE/MSND.CPP & SREC.CPP: 11,025 Hz, Mono
     const targetRate = 11025;
@@ -1010,6 +1122,43 @@ class Sound3DMMManager {
     const resampled = await offlineCtx.startRendering();
     const wavBlob = encodeAudioBufferTo3dmmWav(resampled);
     return blobToBase64(wavBlob);
+  }
+
+  private async upgradeWavBytesToClearDataUrl(
+    bytes: Uint8Array,
+    maxSeconds = 180.0
+  ): Promise<{ audioData: string; upgraded: boolean }> {
+    try {
+      const ctx = this.ensureCtx();
+      const audioBuffer = await decodeWavBytesToAudioBuffer(ctx, bytes);
+      const clearWavBlob = await encodeClearAudioBufferToWav(audioBuffer, maxSeconds);
+      return {
+        audioData: await blobToBase64(clearWavBlob),
+        upgraded: true,
+      };
+    } catch {
+      return {
+        audioData: wavBytesToDataUrlSync(bytes),
+        upgraded: false,
+      };
+    }
+  }
+
+  /**
+   * Converts an existing RIFF WAV / audio DataURL (including MS-ADPCM or 8-bit 11 kHz WAV)
+   * into a clear 44,100 Hz 16-bit PCM WAV DataURL.
+   */
+  public async upgradeAudioDataUrlToClear(
+    audioDataUrl: string,
+    maxSeconds = 180.0
+  ): Promise<string> {
+    try {
+      const bytes = base64ToBytes(audioDataUrl);
+      const res = await this.upgradeWavBytesToClearDataUrl(bytes, maxSeconds);
+      return res.audioData || audioDataUrl;
+    } catch {
+      return audioDataUrl;
+    }
   }
 
   /**
@@ -1227,6 +1376,73 @@ function encodeAudioBufferTo3dmmWav(buffer: AudioBuffer): Blob {
   const chosen = adpcmBytes.length < pcm8Bytes.length ? adpcmBytes : pcm8Bytes;
   const copy = new Uint8Array(chosen.byteLength);
   copy.set(chosen);
+  return new Blob([copy.buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Formats audio to a clear 44,100 Hz 16-bit PCM WAV with gentle 65 Hz high-pass rumble removal
+ * and safe peak normalization so imported/recorded voices and SFX stay crisp without clipping.
+ */
+async function encodeClearAudioBufferToWav(
+  audioBuffer: AudioBuffer,
+  maxSeconds = 30.0
+): Promise<Blob> {
+  const targetRate = 44100;
+  const channels = Math.max(1, Math.min(2, audioBuffer.numberOfChannels || 1));
+  const duration = Math.max(0.1, Math.min(audioBuffer.duration, maxSeconds));
+  const totalSamples = Math.max(1, Math.floor(targetRate * duration));
+
+  const offlineCtx = new OfflineAudioContext(channels, totalSamples, targetRate);
+  const source = offlineCtx.createBufferSource();
+  source.buffer = audioBuffer;
+
+  const highpass = offlineCtx.createBiquadFilter();
+  highpass.type = 'highpass';
+  highpass.frequency.value = 65;
+  highpass.Q.value = 0.707;
+
+  source.connect(highpass);
+  if (audioBuffer.sampleRate > 0 && audioBuffer.sampleRate <= 16000) {
+    const lowpass = offlineCtx.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.value = 4900;
+    lowpass.Q.value = 0.707;
+    highpass.connect(lowpass);
+    lowpass.connect(offlineCtx.destination);
+  } else {
+    highpass.connect(offlineCtx.destination);
+  }
+  source.start(0);
+
+  const rendered = await offlineCtx.startRendering();
+  const outChannels: Float32Array[] = [];
+  let peak = 0;
+  for (let ch = 0; ch < channels; ch++) {
+    const chData = new Float32Array(rendered.getChannelData(ch));
+    for (let i = 0; i < chData.length; i++) {
+      const abs = Math.abs(chData[i]);
+      if (abs > peak) peak = abs;
+    }
+    outChannels.push(chData);
+  }
+
+  let scale = 1.0;
+  if (peak > 0.95) {
+    scale = 0.95 / peak;
+  } else if (peak > 0.02 && peak < 0.72) {
+    scale = Math.min(2.5, 0.88 / peak);
+  }
+  if (Math.abs(scale - 1.0) > 0.01) {
+    for (const chData of outChannels) {
+      for (let i = 0; i < chData.length; i++) {
+        chData[i] = Math.max(-1, Math.min(1, chData[i] * scale));
+      }
+    }
+  }
+
+  const pcm16Bytes = encodeFloatChannelsToPcm16WavBytes(outChannels, rendered.length, targetRate);
+  const copy = new Uint8Array(pcm16Bytes.byteLength);
+  copy.set(pcm16Bytes);
   return new Blob([copy.buffer], { type: 'audio/wav' });
 }
 

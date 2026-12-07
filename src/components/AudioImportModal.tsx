@@ -18,6 +18,7 @@ interface AudioImportModalProps {
   movie: Movie;
   onClose: () => void;
   onAddAudioCue: (cue: ImportedAudioCue) => void;
+  clearAudio?: boolean;
 }
 
 interface SectionCustomSound {
@@ -49,6 +50,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   movie,
   onClose,
   onAddAudioCue,
+  clearAudio = false,
 }) => {
   const [tab, setTab] = useState<'sfx' | 'speech' | 'music' | 'record' | 'custom'>('sfx');
   const [catalog, setCatalog] = useState<CatalogSoundItem[]>([]);
@@ -213,7 +215,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     setErrorMsg(null);
     try {
       const extracted = await sound3DMM.extractSoundItemCueData(item);
-      const isCustom = Boolean(item.sampleFile || item.midiFileUrl || extracted?.isCustomAudio);
+      const isCustom = Boolean(
+        item.sampleFile || item.midiFileUrl || extracted?.isCustomAudio || extracted?.wasUpgradedToClear
+      );
       onAddAudioCue({
         id: 'snd_' + Math.random().toString(36).substring(2, 9),
         frame: currentFrame,
@@ -297,13 +301,13 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
         return;
       }
 
-      // Authentic 3DMM formatting: 11,025 Hz Mono 8-bit -> Microsoft ADPCM WAV
+      // Format audio as 44.1kHz 16-bit PCM WAV when Clear Sounds & Voices is ON, or authentic 11,025 Hz 3DMM ADPCM when OFF
       const dataUrl = await sound3DMM.bitcrushAudioFile(file);
       const cleanBase = file.name.replace(/\.(wav|mp3|ogg|webm|m4a|aac|flac)$/i, '') || file.name;
       const cue: ImportedAudioCue = {
         id: 'snd_' + Math.random().toString(36).substring(2, 9),
         frame: currentFrame,
-        filename: `${cleanBase} (3DMM)`,
+        filename: `${cleanBase} ${clearAudio ? '(Clear WAV)' : '(3DMM)'}`,
         audioData: dataUrl,
         category: importCategory,
         isCustomAudio: true,
@@ -551,7 +555,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
           {tab === 'record' ? (
             <div className="flex flex-col gap-3 py-1">
               <div className="studio-well p-2.5 text-purple-200 leading-relaxed">
-                Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). It is formatted to authentic 11,025 Hz Mono 8-bit / Microsoft ADPCM WAV, saved locally for your next visit, and packed into <code className="text-amber-300">.3mm</code>!
+                {clearAudio
+                  ? <>Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). Clear Sounds &amp; Voices is ON, so it is saved in clear <strong className="text-emerald-300">44,100 Hz 16-bit PCM WAV</strong> format and packed into <code className="text-amber-300">.3mm</code>!</>
+                  : <>Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). It is formatted to authentic 11,025 Hz Mono 8-bit / Microsoft ADPCM WAV, saved locally for your next visit, and packed into <code className="text-amber-300">.3mm</code>!</>}
               </div>
 
               <div className="flex items-center gap-2">
@@ -616,14 +622,19 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
 
                 {isProcessing && (
                   <div className="text-amber-300 font-semibold">
-                    Formatting voice to 11,025 Hz MS-ADPCM WAV...
+                    {clearAudio
+                      ? 'Formatting voice to 44,100 Hz 16-bit PCM WAV...'
+                      : 'Formatting voice to 11,025 Hz MS-ADPCM WAV...'}
                   </div>
                 )}
 
                 {recordedDataUrl && !isRecording && !isProcessing && (
                   <div className="w-full flex flex-col gap-2 border-t border-purple-900/70 pt-2.5">
                     <div className="flex items-center justify-between text-[11px] text-emerald-300">
-                      <span>Voice ready ({recordedDurationSec}s • 11kHz 3DMM ADPCM WAV)</span>
+                      <span>
+                        Voice ready ({recordedDurationSec}s •{' '}
+                        {clearAudio ? '44.1kHz 16-bit Clear WAV' : '11kHz 3DMM ADPCM WAV'})
+                      </span>
                       <button
                         type="button"
                         onClick={() => {
@@ -660,7 +671,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
           ) : tab === 'custom' ? (
             <div className="flex flex-col gap-3 py-2">
               <div className="studio-well p-2.5 text-purple-200 leading-relaxed">
-                Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Audio clips are converted to authentic 11,025 Hz Mono 8-bit PCM and compressed with Microsoft ADPCM matching original 3DMM, then saved locally &amp; placed in your chosen section.
+                {clearAudio
+                  ? <>Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Clear Sounds &amp; Voices is ON, so audio clips are converted to clear <strong className="text-emerald-300">44,100 Hz 16-bit PCM WAV</strong>, saved locally &amp; placed in your chosen section.</>
+                  : <>Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Audio clips are converted to authentic 11,025 Hz Mono 8-bit PCM and compressed with Microsoft ADPCM matching original 3DMM, then saved locally &amp; placed in your chosen section.</>}
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -705,7 +718,11 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
               <label className="studio-btn cursor-pointer p-4 flex flex-col items-center gap-2 text-center border-dashed border-2 border-amber-400">
                 <Upload size={22} className="text-amber-300" />
                 <span className="font-bold text-amber-200">
-                  {isProcessing ? 'Formatting to 11,025 Hz 3DMM ADPCM...' : 'Click to choose audio or .mid file'}
+                  {isProcessing
+                    ? clearAudio
+                      ? 'Converting to 44,100 Hz 16-bit Clear WAV...'
+                      : 'Formatting to 11,025 Hz 3DMM ADPCM...'
+                    : 'Click to choose audio or .mid file'}
                 </span>
                 <input
                   type="file"

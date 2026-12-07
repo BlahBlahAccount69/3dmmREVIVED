@@ -93,6 +93,7 @@ export default function App() {
   const [isRecordingMovement, setIsRecordingMovement] = useState(false);
   const [enableInterpolation, setEnableInterpolation] = useState(false);
   const [enableShading, setEnableShading] = useState(false);
+  const [clearAudio, setClearAudio] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [mobileTab, setMobileTab] = useState<'stage' | 'cast'>('stage');
   const [isAudioModalOpen, setIsAudioModalOpen] = useState(false);
@@ -872,7 +873,6 @@ export default function App() {
     tdfCno: number;
     tdts: number;
     mtrlCno?: number;
-    color?: string;
     action?: TdtAction | string;
   }) => {
     if (!currentScene) return;
@@ -896,7 +896,6 @@ export default function App() {
         [currentFrame]: {
           ...pos,
           y: pos.y + 1.5,
-          ...(spec.color ? { color: spec.color } : {}),
         },
       },
     };
@@ -2116,9 +2115,9 @@ export default function App() {
               void sound3DMM.playUiWav('DROPDN.WAV');
               setShowSettingsModal(true);
             }}
-            title="Rendering & Playback Settings (Shading & Interpolation)"
+            title="Rendering, Audio & Playback Settings"
             className={`studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 ${
-              enableInterpolation || enableShading
+              enableInterpolation || enableShading || clearAudio
                 ? 'text-amber-300 border-amber-400'
                 : 'text-purple-100'
             }`}
@@ -2501,7 +2500,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Studio Settings Modal (Shading & Interpolation — Both OFF by default) */}
+      {/* Studio Settings Modal (All switches OFF by default) */}
       {showSettingsModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="studio-panel p-4 max-w-md w-full text-xs text-white flex flex-col gap-3">
@@ -2539,7 +2538,12 @@ export default function App() {
 
             <label className="studio-well p-2.5 flex items-start justify-between gap-3 cursor-pointer">
               <div className="flex flex-col gap-0.5">
-                <span className="font-bold text-cyan-200 text-xs">Interpolation (Sub-frame Tweening)</span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold text-cyan-200 text-xs">Interpolation (Sub-frame Tweening)</span>
+                  <span className="px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide bg-amber-500/20 border border-amber-400/70 text-amber-300">
+                    EXPERIMENTAL
+                  </span>
+                </div>
                 <span className="text-[11px] text-purple-200 leading-snug">
                   When OFF (default), poses, keyframes &amp; 3D word animations step sharply at classic 6 FPS frames. Turn ON for smooth sub-frame tweening.
                 </span>
@@ -2550,9 +2554,31 @@ export default function App() {
                 onChange={(e) => {
                   const next = e.target.checked;
                   setEnableInterpolation(next);
-                  setStatusMessage(`Settings: Interpolation ${next ? 'ON' : 'OFF (No Interpolation)'}.`);
+                  setStatusMessage(`Settings: Interpolation (EXPERIMENTAL) ${next ? 'ON' : 'OFF (No Interpolation)'}.`);
                 }}
                 className="mt-1 w-4 h-4 accent-cyan-400 shrink-0 cursor-pointer"
+              />
+            </label>
+
+            <label className="studio-well p-2.5 flex items-start justify-between gap-3 cursor-pointer">
+              <div className="flex flex-col gap-0.5">
+                <span className="font-bold text-emerald-300 text-xs">Clear Sounds &amp; Voices (16-bit 44.1 kHz)</span>
+                <span className="text-[11px] text-purple-200 leading-snug">
+                  When OFF (default), sounds use classic 11,025 Hz 8-bit / ADPCM 3DMM audio. Turn ON for clearer playback and to convert newly imported movies, sounds &amp; voices into clear 44,100 Hz 16-bit PCM WAV.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={clearAudio}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setClearAudio(next);
+                  sound3DMM.setClearAudio(next);
+                  setStatusMessage(
+                    `Settings: Clear Sounds & Voices ${next ? 'ON (44.1 kHz 16-bit WAV & clarity filter)' : 'OFF (Classic 11 kHz 3DMM audio)'}.`
+                  );
+                }}
+                className="mt-1 w-4 h-4 accent-emerald-400 shrink-0 cursor-pointer"
               />
             </label>
 
@@ -2562,11 +2588,13 @@ export default function App() {
                 onClick={() => {
                   setEnableShading(false);
                   setEnableInterpolation(false);
-                  setStatusMessage('Reset settings to defaults: No Shading & No Interpolation.');
+                  setClearAudio(false);
+                  sound3DMM.setClearAudio(false);
+                  setStatusMessage('Reset settings to defaults: All OFF.');
                 }}
                 className="studio-btn px-2.5 py-1 text-[11px] text-purple-200"
               >
-                Reset Defaults (Both OFF)
+                Reset Defaults (All OFF)
               </button>
               <button
                 type="button"
@@ -2585,6 +2613,7 @@ export default function App() {
           currentFrame={currentFrame}
           isOpen={isAudioModalOpen}
           movie={movie}
+          clearAudio={clearAudio}
           onClose={() => setIsAudioModalOpen(false)}
           onAddAudioCue={handleAddAudioCue}
         />

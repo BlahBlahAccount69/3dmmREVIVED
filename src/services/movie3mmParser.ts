@@ -25,7 +25,6 @@ import {
   loadThreeDmmCatalog,
   normalizeTdtActionName,
   ParsedAction,
-  resolveMtrlHex,
 } from './threeDmmEngine';
 import { sound3DMM } from './soundLibrary';
 import { loadBasePalette } from './mbmpDecoder';
@@ -948,8 +947,8 @@ export async function loadOfficial3mmMovie(
         keyframes[0] = { x: actrBaseX, y: actrBaseY, z: actrBaseZ, rotY: 0 };
       }
 
-      // Apply optional per-keyframe COLR chunk OR multi-frame TDT aetCost color changes
-      const colrKid = chunky.findKid(actrMeta, 'COLR');
+      // Apply optional per-keyframe COLR chunk only on non-TDT props (3D words use authentic MTRL materials cleanly without hue tinting)
+      const colrKid = !tdtSpec ? chunky.findKid(actrMeta, 'COLR') : undefined;
       const colorByFrame = new Map<number, string>();
       if (colrKid) {
         try {
@@ -968,7 +967,6 @@ export async function loadOfficial3mmMovie(
       if (tdtSpec && ggaeMeta) {
         const gg = parseGG(await chunky.readChunk('GGAE', ggaeMeta.cno));
         let initialTdtMtrl: number | undefined;
-        let lastTdtMtrl: number | undefined;
         const sortedAevFrames = Array.from(eventsByFrame.keys()).sort((a, b) => a - b);
         for (const f of sortedAevFrames) {
           for (const ev of eventsByFrame.get(f) || []) {
@@ -978,17 +976,10 @@ export async function loadOfficial3mmMovie(
             const mCtg = readTagReversed(gg.data, ev.varOffset + 20);
             const mtrlCno = gg.dv.getUint32(ev.varOffset + 24, true);
             if (mCtg !== 'MTRL') continue;
-            if (initialTdtMtrl === undefined) {
-              initialTdtMtrl = mtrlCno;
-            }
-            if (mtrlCno !== lastTdtMtrl) {
-              lastTdtMtrl = mtrlCno;
-              const hex = await resolveMtrlHex(mtrlCno, basePalette, chunky);
-              if (hex && (!colorByFrame.has(f))) {
-                colorByFrame.set(f, hex);
-              }
-            }
+            initialTdtMtrl = mtrlCno;
+            break;
           }
+          if (initialTdtMtrl !== undefined) break;
         }
         if (initialTdtMtrl !== undefined) {
           // Ensure frame 0 uses initialTdtMtrl cleanly
@@ -1179,7 +1170,7 @@ export async function loadOfficial3mmMovie(
             cue.playlist = hydratedList;
             cue.isMidi = Boolean(hydratedList[0].isMidi);
             cue.category = hydratedList[0].category || cue.category;
-            if (hydratedList.some((h) => h.isEmbeddedInMovie)) {
+            if (hydratedList.some((h) => h.isEmbeddedInMovie || h.wasUpgradedToClear)) {
               cue.isCustomAudio = true;
             }
             cue.midiData = hydratedList[0].midiData;
@@ -1199,7 +1190,7 @@ export async function loadOfficial3mmMovie(
               cue.isMidi = true;
             }
             cue.category = extracted.category || cue.category;
-            if (extracted.isEmbeddedInMovie) {
+            if (extracted.isEmbeddedInMovie || extracted.wasUpgradedToClear) {
               cue.isCustomAudio = true;
             }
             if (extracted.name) cue.filename = extracted.name;

@@ -2100,12 +2100,44 @@ function summarizeGeBlackBackdrops(cuts: Array<{ frame: number; icam: number }>)
   return { activeBackdrops, backdropSummary };
 }
 
-function isVisualFxSingleGlyph(text: string): boolean {
-  const t = text.trim();
-  if (!t || t.length > 2) return false;
-  // Single non-alphanumeric symbols or repeated single-letter bar/beam glyphs like "I", "|", "_", "*"
-  if (/^[|_*•.\-+~=/\\]+$/.test(t)) return true;
-  if (t === 'I' || t === 'l' || t === 'O') return true;
+const PRIMITIVE_SHAPE_NAMES = new Set(['cube', 'sphere', 'cylinder', 'torus']);
+
+function isPrimitiveShapePropName(name: string): boolean {
+  return PRIMITIVE_SHAPE_NAMES.has((name || '').trim().toLowerCase());
+}
+
+function isCustomPropOrFxTdt(
+  tdt: TdtTextEntity,
+  duplicateCount: number
+): boolean {
+  const t = (tdt.text || '').trim();
+  if (!t) return true;
+  const noSpaces = t.replace(/\s+/g, '');
+  // Single or 2-char glyphs used as beams, bars, dots, wheels, ornaments, etc.
+  if (noSpaces.length <= 2) return true;
+  // Repeated single character runs of any length (e.g. "---", "===", "I I I", "oooo", "___", "...")
+  if (/^(.)\1+$/i.test(noSpaces)) return true;
+  // Symbol / ASCII-art only strings (no letters at all, e.g. "|--|", "<>", "###", "000", "/_\\")
+  if (!/[A-Za-z]/.test(t) && !/^\d{4}$/.test(t)) return true;
+  // Repeated identical 3D texts in the same scene are almost always duplicated geometry parts
+  if (duplicateCount >= 2 && t.length <= 16) return true;
+
+  // Check if the 3D text was non-uniformly stretched or tilted like sculpted geometry
+  const kfs = Object.values(tdt.keyframes || {});
+  const isSculptedGeometry = kfs.some((k) => {
+    const sx = k.scaleX ?? 1;
+    const sy = k.scaleY ?? 1;
+    const sz = k.scaleZ ?? 1;
+    const minS = Math.max(0.02, Math.min(sx, sy, sz));
+    const maxS = Math.max(sx, sy, sz);
+    const nonUniformStretch = maxS / minS > 1.45;
+    const tilted = Math.abs(k.rotX ?? 0) > 0.35 || Math.abs(k.rotZ ?? 0) > 0.35;
+    return nonUniformStretch || tilted;
+  });
+  if (isSculptedGeometry && (!/\s/.test(t) || t.length <= 5)) {
+    return true;
+  }
+
   return false;
 }
 
@@ -2515,6 +2547,22 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         };
       });
 
+      interface CustomPartNode {
+        label: string;
+        kind: 'shape' | 'glyph3d';
+        startX: number;
+        startY: number;
+        startZ: number;
+        dx: number;
+        dy: number;
+        dz: number;
+        moves: boolean;
+        color?: string;
+        place: string;
+        movementSummary: string;
+      }
+      const customPartNodes: CustomPartNode[] = [];
+
       const props = sc.props.map((p) => {
         const timeline: Array<{ frame: number; action: string }> = [];
         const actionsSet: string[] = [];
@@ -2541,6 +2589,25 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         if (motion.rawSeries.length > 0) {
           sceneTrackers.push({ label: p.name, series: motion.rawSeries });
         }
+        const isPrimitiveShape = isPrimitiveShapePropName(p.name);
+        if (isPrimitiveShape && motion.rawSeries.length > 0) {
+          const s0 = motion.rawSeries[0];
+          const s1 = motion.rawSeries[motion.rawSeries.length - 1];
+          customPartNodes.push({
+            label: p.name,
+            kind: 'shape',
+            startX: s0.x,
+            startY: s0.y,
+            startZ: s0.z,
+            dx: s1.x - s0.x,
+            dy: s1.y - s0.y,
+            dz: s1.z - s0.z,
+            moves: motion.moves,
+            color: motion.color,
+            place: motion.startPosition?.place || 'stage',
+            movementSummary: motion.movementSummary,
+          });
+        }
 
         return {
           name: p.name,
@@ -2556,26 +2623,141 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
           ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 12) } : {}),
           ...(motion.scaleSummary ? { scaleSummary: motion.scaleSummary } : {}),
           ...(motion.color ? { color: motion.color } : {}),
+          ...(isPrimitiveShape ? { isPrimitiveShape: true } : {}),
         };
       });
 
       const allTdtEntities = (sc.tdtTexts || []).filter((t) => Boolean((t.text || '').trim()));
-      const glyphFxCounts = new Map<string, number>();
+      const rawTdtTextCounts = new Map<string, number>();
+      for (const t of allTdtEntities) {
+        const k = t.text.trim().toLowerCase();
+        rawTdtTextCounts.set(k, (rawTdtTextCounts.get(k) || 0) + 1);
+      }
+
+      const glyphFxGroups = new Map<
+        string,
+        { text: string; count: number; moves: boolean; actions: Set<string>; summary?: string }
+      >();
       const realWordTdtEntities: typeof allTdtEntities = [];
+
       for (const t of allTdtEntities) {
         const cleanTxt = t.text.trim();
-        if (isVisualFxSingleGlyph(cleanTxt)) {
-          glyphFxCounts.set(cleanTxt, (glyphFxCounts.get(cleanTxt) || 0) + 1);
+        const dupCount = rawTdtTextCounts.get(cleanTxt.toLowerCase()) || 1;
+        if (isCustomPropOrFxTdt(t, dupCount)) {
+          const timeline: Array<{ frame: number; action: string }> = [];
+          const acts = new Set<string>();
+          if (t.actionKeyframes && Object.keys(t.actionKeyframes).length > 0) {
+            Object.entries(t.actionKeyframes)
+              .sort(([fa], [fb]) => Number(fa) - Number(fb))
+              .forEach(([fStr, v]) => {
+                const nm = String(v.action || '').trim();
+                if (!nm) return;
+                acts.add(nm);
+                timeline.push({ frame: Number(fStr), action: nm });
+              });
+          } else if (t.action) {
+            acts.add(String(t.action));
+            timeline.push({ frame: 0, action: String(t.action) });
+          }
+          const motion = summarizeEntityMotion({
+            keyframes: t.keyframes,
+            actionTimeline: timeline,
+            isWorldMode,
+            getBgViewAtFrame,
+          });
+          if (motion.rawSeries.length > 0) {
+            const s0 = motion.rawSeries[0];
+            const s1 = motion.rawSeries[motion.rawSeries.length - 1];
+            customPartNodes.push({
+              label: `3D glyph "${cleanTxt}"`,
+              kind: 'glyph3d',
+              startX: s0.x,
+              startY: s0.y,
+              startZ: s0.z,
+              dx: s1.x - s0.x,
+              dy: s1.y - s0.y,
+              dz: s1.z - s0.z,
+              moves: motion.moves,
+              color: motion.color,
+              place: motion.startPosition?.place || 'stage',
+              movementSummary: motion.movementSummary,
+            });
+          }
+          const grpKey = cleanTxt;
+          const existing = glyphFxGroups.get(grpKey);
+          if (existing) {
+            existing.count += 1;
+            existing.moves = existing.moves || motion.moves;
+            acts.forEach((a) => existing.actions.add(a));
+          } else {
+            glyphFxGroups.set(grpKey, {
+              text: cleanTxt,
+              count: 1,
+              moves: motion.moves,
+              actions: acts,
+              summary: motion.moves ? motion.movementSummary : undefined,
+            });
+          }
         } else {
           realWordTdtEntities.push(t);
         }
       }
 
+      // Cluster co-located or co-moving primitive shapes & sculpted 3D text parts into cohesive custom prop assemblies
+      const customPropAssemblies: string[] = [];
+      if (customPartNodes.length >= 2) {
+        const visited = new Array<boolean>(customPartNodes.length).fill(false);
+        for (let i = 0; i < customPartNodes.length; i++) {
+          if (visited[i]) continue;
+          const queue = [i];
+          visited[i] = true;
+          const cluster: CustomPartNode[] = [];
+          while (queue.length > 0) {
+            const curIdx = queue.shift()!;
+            const cur = customPartNodes[curIdx];
+            cluster.push(cur);
+            for (let j = 0; j < customPartNodes.length; j++) {
+              if (visited[j]) continue;
+              const oth = customPartNodes[j];
+              const startDist = Math.hypot(
+                cur.startX - oth.startX,
+                cur.startY - oth.startY,
+                cur.startZ - oth.startZ
+              );
+              const motionDiff = Math.hypot(cur.dx - oth.dx, cur.dy - oth.dy, cur.dz - oth.dz);
+              const bothMoveTogether = cur.moves && oth.moves && motionDiff <= 2.0 && startDist <= 12.0;
+              if (startDist <= 5.2 || bothMoveTogether) {
+                visited[j] = true;
+                queue.push(j);
+              }
+            }
+          }
+          if (cluster.length >= 2) {
+            const partCounts = new Map<string, number>();
+            const colorSet = new Set<string>();
+            for (const c of cluster) {
+              partCounts.set(c.label, (partCounts.get(c.label) || 0) + 1);
+              if (c.color) colorSet.add(c.color);
+            }
+            const partDesc = Array.from(partCounts.entries())
+              .map(([lbl, cnt]) => (cnt > 1 ? `${cnt}x ${lbl}` : lbl))
+              .join(', ');
+            const movingNode = cluster.find((c) => c.moves);
+            const colorNote = colorSet.size > 0 ? ` (colors: ${Array.from(colorSet).slice(0, 4).join(', ')})` : '';
+            const motionNote = movingNode ? `; ${movingNode.movementSummary}` : `; stationed at ${cluster[0].place}`;
+            customPropAssemblies.push(
+              `Custom prop assembly (${cluster.length} combined parts: ${partDesc})${colorNote}${motionNote} — treat as ONE in-universe object/scenery prop, NEVER describe as separate shapes or "shifting 3D text"`
+            );
+          }
+        }
+      }
+
       const words3D = realWordTdtEntities.map((t) => t.text);
-      const visual3dEffects = Array.from(glyphFxCounts.entries()).map(
-        ([glyph, cnt]) =>
-          `${cnt > 1 ? `${cnt}x ` : ''}3D visual graphic shape "${glyph}" (used for beams, lasers, bars, rods, or stars rather than spoken words)`
-      );
+      const visual3dEffects = Array.from(glyphFxGroups.values()).map((g) => {
+        const countPrefix = g.count > 1 ? `${g.count}x ` : '';
+        const motionNote = g.summary ? ` (${g.summary})` : '';
+        return `${countPrefix}custom 3D sculpted prop/FX piece "${g.text}"${motionNote} — depicts an in-universe object, beam, trim, or decoration, NOT spoken/shifting text`;
+      });
 
       const words3DDetails = realWordTdtEntities.map((t) => {
         const timeline: Array<{ frame: number; action: string }> = [];
@@ -2715,6 +2897,7 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         })),
         actors,
         props,
+        ...(customPropAssemblies.length > 0 ? { customPropAssemblies } : {}),
         words3D,
         ...(visual3dEffects.length > 0 ? { visual3dEffects } : {}),
         ...(words3DDetails.length > 0 ? { words3DDetails } : {}),
@@ -3169,6 +3352,9 @@ export async function generateAiMovie(options: {
             pitch: task.pitch,
             speed: task.speed,
           });
+          if (sound3DMM.getClearAudio() && res.audioData) {
+            res.audioData = await sound3DMM.upgradeAudioDataUrlToClear(res.audioData, 180.0);
+          }
           ttsResultMap.set(task.key, res);
         } catch (err) {
           console.warn('SAPI4 TTS synthesis failed for line:', task.text, err);
@@ -3523,7 +3709,6 @@ export async function generateAiMovie(options: {
         tp.scaleZ !== undefined && Number.isFinite(tp.scaleZ) && tp.scaleZ > 0.01
           ? clamp(tp.scaleZ, 0.05, 8.0)
           : baseSc;
-      const tdtHex = validHex(tp.colorHex);
       const basePos: KeyframePosition = {
         x: clamp(tp.x, -30, 30),
         y: clamp(tp.y, -5, 22),
@@ -3535,7 +3720,6 @@ export async function generateAiMovie(options: {
         scaleY: Number(sy.toFixed(3)),
         scaleZ: Number(sz.toFixed(3)),
         visible: true,
-        ...(tdtHex ? { color: tdtHex } : {}),
       };
 
       const matchedTdtAction = normalizeTdtActionName(tp.action);
@@ -3584,16 +3768,15 @@ export async function generateAiMovie(options: {
             k.scaleZ !== undefined && Number.isFinite(k.scaleZ) && k.scaleZ > 0.01
               ? k.scaleZ
               : (kBase ?? sz);
+          const { colorHex: _dropHex, ...restK } = k;
           return {
-            ...k,
+            ...restK,
             scaleX: kSx,
             scaleY: kSy,
             scaleZ: kSz,
-            colorHex: k.colorHex ?? tdtHex,
           };
         });
         kfs = buildEntityKeyframes(mappedTdtKfs, totalFrames, basePos.x, basePos.z, {
-          colorHex: tdtHex,
           startFrame: startF,
           endFrame: hasValidEndF ? rawEndF : undefined,
           isActor: false,

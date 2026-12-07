@@ -195,7 +195,7 @@ Black, White, Sky and Space: GE-Black Background
      * Always pick authentic sculpted props from catalogSummary.props FIRST: Vehicles/Aircraft ("Car", "Police car", "Taxi", "Ambulance", "Airplane", "Rocket", "Spaceship", "Balloon", "Parachute"), Containers/Setpieces ("Safe", "Treasure chest", "Coffin", "Tent", "Totem pole 1", "Totem pole 2", "Earth"), and FX ("Explosio").
      * Rotate & orient EVERY prop & vehicle naturally with rotX, rotY, rotZ (e.g. Car driving diagonally -> rotY = atan2(dx, dz); climbing Airplane -> rotX = -0.35, rotY = atan2(dx, dz), rotZ = 0.25; angled Treasure chest or Safe facing a character -> rotY = +/-0.6..+/-1.57; rotating planetary rings/Earth/props across keyframes)!
      * When building custom objects NOT in catalogSummary.props, NEVER drop one plain Cube! Combine rotated/scaled Cylinders (columns, handles, pipes, barrels, cannons, limbs), Toruses (wheels, halos, portals, arches, rings), Spheres (bulbs, domes, orbs, heads, boulders), thin beveled Cube panels/slabs, real 3DMM props, and 3D text signage!
-   - You can change the color of Torus, Cube, Sphere, Explosion (Explosio), Cylinder props (plus tdtTexts and textBoxes) using colorHex ("#rrggbb") — even animating colors across keyframes! Do NOT tint actors or non-shape props (Car, Safe, Tent, etc.) with colorHex; use costumePreset for those.
+   - You can change the color of Torus, Cube, Sphere, Explosion (Explosio), Cylinder props (plus textBoxes) using colorHex ("#rrggbb") — even animating colors across keyframes! Do NOT tint actors, tdtTexts, or non-shape props (Car, Safe, Tent, etc.) with colorHex; use costumePreset for those.
    - Non-uniform stretch & full 3D rotation: scaleX, scaleY, scaleZ (0.04 to 10.0) and rotX, rotY, rotZ (radians) on ANY prop, actor, or 3D word (stationary tilts OR animated multi-keyframe spins/turns)!
    - EXACT 3DMM PRIMITIVE DIMENSIONS (measured from TMPLS.3CN — compute exact joins!):
      * Sphere: 6x6x6 raw diameter (radius 3.0 * scale) centered at origin. Resting on y=0 requires center y = 3.0 * scaleY. Use for planets, orbs, domes, boulder rocks, bulbs, balls.
@@ -209,7 +209,7 @@ Black, White, Sky and Space: GE-Black Background
      * CUSTOM COMPUTER WORKSTATION (assembled desk + workstation + glowing 3D screen):
        - Desk top: Cube #92400e or #475569 (scaleX:1.8, scaleY:0.08, scaleZ:0.9, y:2.0) + 4 Cylinder legs (scaleX:0.14, scaleY:0.40, scaleZ:0.14, y:1.0 at desk corners) + arched Torus cable loop (scale:0.08, rotY:0.5)
        - Monitor bezel: Cube #334155 (scaleX:0.78, scaleY:0.54, scaleZ:0.10, y:3.9, z:-0.8) + Cylinder stand (scaleX:0.12, scaleY:0.16, scaleZ:0.12, y:2.55, z:-0.8)
-       - Glowing screen inset: Cube #0ea5e9 or #0f172a (scaleX:0.68, scaleY:0.44, scaleZ:0.03, y:3.92, z:-0.50) + optional tdtTexts screen message ("ONLINE", scale:0.11, colorHex:"#38bdf8", x:0, y:3.75, z:-0.34, action:"At Rest")
+       - Glowing screen inset: Cube #0ea5e9 or #0f172a (scaleX:0.68, scaleY:0.44, scaleZ:0.03, y:3.92, z:-0.50) + optional tdtTexts screen message ("ONLINE", scale:0.11, x:0, y:3.75, z:-0.34, action:"At Rest")
        - Keyboard: Cube #cbd5e1 (scaleX:0.58, scaleY:0.04, scaleZ:0.22, y:2.30, z:0.5, rotX:0.12) + Mouse Sphere #94a3b8 (scaleX:0.08, scaleY:0.05, scaleZ:0.11, x:2.0, y:2.32, z:0.6) + Desk Lamp (Cylinder neck rotZ:0.45 + Sphere shade)
      * CUSTOM FORUM / PLAZA SETPIECE (columns + tiered ring + arch + podium):
        - Tiered seating/arena ring: horizontal Torus #cbd5e1 (rotX:1.57, scaleX:1.4, scaleY:1.4, scaleZ:0.32, y:0.3)
@@ -310,7 +310,7 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
       scaleY: { type: 'NUMBER', description: 'Optional non-uniform height stretch/squash (0.05 to 10.0).' },
       scaleZ: { type: 'NUMBER', description: 'Optional non-uniform depth stretch/squash (0.05 to 10.0).' },
       visible: { type: 'BOOLEAN', description: 'Set false to hide or vanish at this frame, true to appear.' },
-      colorHex: { type: 'STRING', description: 'Optional per-keyframe #rrggbb color ONLY for Torus, Cube, Sphere, Cylinder, Explosio, or tdtTexts (never actors).' },
+      colorHex: { type: 'STRING', description: 'Optional per-keyframe #rrggbb color ONLY for Torus, Cube, Sphere, Cylinder, or Explosio props (never actors or tdtTexts).' },
     },
     required: ['frame', 'x', 'y', 'z', 'rotY'],
   };
@@ -439,7 +439,6 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
                   fontName: { type: 'STRING' },
                   shapeName: { type: 'STRING' },
                   action: { type: 'STRING' },
-                  colorHex: { type: 'STRING' },
                   startFrame: { type: 'INTEGER' },
                   endFrame: { type: 'INTEGER' },
                   x: { type: 'NUMBER' },
@@ -599,7 +598,9 @@ export interface MoviePlotDigest {
       actionTimeline?: Array<{ frame: number; action: string }>;
       scaleSummary?: string;
       color?: string;
+      isPrimitiveShape?: boolean;
     }>;
+    customPropAssemblies?: string[];
     words3D: string[];
     visual3dEffects?: string[];
     words3DDetails?: Array<{
@@ -629,12 +630,16 @@ export interface MoviePlotDigest {
 
 export const PLOT_GENERATOR_SYSTEM_INSTRUCTION =
   'You are a creative yet strictly factual 3D Movie Maker story narrator helping a viewer understand the EXACT movie they are currently watching. ' +
-  'You receive a chronological breakdown of every scene in the movie: settingDescription & sceneName, activeBackdrops / backdropSummary, cameraCuts (with frame, viewIndex, and environment), transitions, actors with their actions, camera-aware positions & full movement paths (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), props with their actions, sizes, colors, positions & movements, real 3D titles (words3D / words3DDetails) separated from single-glyph 3D visual FX shapes (visual3dEffects like laser beams or stars), spatialInteractions, ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits / onscreen2dText), castAliases, and tagged audio cues ([SPEECH], [SFX], [MUSIC] with frame numbers in soundsAndMusic). ' +
+  'You receive a chronological breakdown of every scene in the movie: settingDescription & sceneName, activeBackdrops / backdropSummary, cameraCuts (with frame, viewIndex, and environment), transitions, actors with their actions, camera-aware positions & full movement paths (startPosition, endPosition, pathWaypoints, movementSummary, actionTimeline), props with their actions, sizes, colors, positions & movements, customPropAssemblies (clusters of shapes and/or sculpted 3D text combined into custom props or scenery), real 3D titles/signs (words3D / words3DDetails) separated from sculpted 3D text/glyph FX & prop parts (visual3dEffects), spatialInteractions, ALL onscreen 2D text boxes/dialogue/narration/credits (captionsAndCredits / onscreen2dText), castAliases, and tagged audio cues ([SPEECH], [SFX], [MUSIC] with frame numbers in soundsAndMusic). ' +
   'CRITICAL ACCURACY RULES — FOLLOW EVERY ONE STRICTLY: ' +
   '1) "GE-Black" CAMERA ANGLES ARE NOT ALL BLACK! "GE-Black" is merely 3DMM\'s name for its 4-backdrop stage, where ONLY ONE angle (viewIndex 0) is Solid Black and the OTHER THREE angles are NON-BLACK: viewIndex 1 = Solid White backdrop/studio, viewIndex 2 = Bright Blue Sky & clouds, viewIndex 3 = Outer Space Starfield. Always read each scene\'s activeBackdrops, backdropSummary, and cameraCuts[].environment! NEVER call a scene "black" or "in darkness" when its active viewIndex is 1 (White), 2 (Blue Sky), or 3 (Outer Space Starfield), and recognize brief 1–2 frame cuts to viewIndex 1 (Solid White) during space/action scenes as bright flashes/explosions/laser impacts rather than separate rooms! ' +
   '2) NEVER HALLUCINATE OR INVENT EVENTS: Every character, location, prop, dialogue beat, and plot twist in your summary MUST be directly grounded in the actual scenes, actions, positions/movements, props, 2D captions/credits, 3D titles, and [SPEECH]/[SFX]/[MUSIC] cues provided. Do NOT make up backstory, unshown dialogue, or fake black backgrounds. ' +
   '3) RESPECT EXACT POSITIONS, PATHS & INTERACTIONS: Use movementSummary, startPosition, endPosition, pathWaypoints, and spatialInteractions so your plot reflects WHERE characters and objects start, travel (including out-and-back sweeps or escapes), meet, chase, rise, fall, appear, or vanish. ' +
-  '4) READ ALL DIALOGUE, 2D TEXT & CAST ALIASES: Read EVERY line of captionsAndCredits / onscreen2dText AND every [SPEECH] line in soundsAndMusic (dialogue and story cards often reveal the core plot!). Treat visual3dEffects (like repeated "I", "|", "_", "*") as visual beams/rods/stars rather than spoken words. Check castAliases AND credits/2D/3D text for character role names (e.g. "Michael - Owtzain", "Sasha ... as Rover", "Charlie Venus Pilot #1", "Lead Explorer Bino") and consistently refer to actors by their character alias/role name when given! ' +
+  '4) READ ALL DIALOGUE, 2D TEXT & CAST ALIASES: Read EVERY line of captionsAndCredits / onscreen2dText AND every [SPEECH] line in soundsAndMusic (dialogue and story cards often reveal the core plot!). Check castAliases AND credits/2D/3D text for character role names (e.g. "Michael - Owtzain", "Sasha ... as Rover", "Charlie Venus Pilot #1", "Lead Explorer Bino") and consistently refer to actors by their character alias/role name when given! ' +
+  '5) CUSTOM PROPS MADE OF 3D TEXT & SHAPES — NEVER RUIN THE ILLUSION: In 3D Movie Maker, creators frequently combine, stretch, tilt, and move 3D Text glyphs (tdtTexts) AND primitive shapes (Cube, Sphere, Cylinder, Torus) together to sculpt custom props, furniture, vehicles, buildings, decorations, weapons, screens, beams, and visual effects! ' +
+  '   - NEVER say phrases like "shifting 3D text", "moving 3D text", "floating 3D text", "shifting letters", "made of 3D text", or "primitive cubes/cylinders/shapes" — NEVER expose how a custom prop or effect was constructed! ' +
+  '   - Interpret customPropAssemblies and visual3dEffects in-universe using scene context, dialogue, SFX, colors, and motion (for example: beams/lasers, walls, vehicles, furniture, Christmas/holiday objects, machines, or props), or skip purely decorative background geometry if unremarkable. ' +
+  '   - Treat entries in words3D as onscreen words ONLY when they are clearly readable titles, banners, or signs (and refer to them naturally as titles, banners, or signs — NEVER as "shifting 3D text"). ' +
   'Write ONE cohesive, engaging, completely accurate plot summary in plain prose (no bullet points, no markdown, no "Scene 1:" labels): 2–4 sentences for short 1–3 scene movies, or 4–7 sentences for longer multi-scene movies so all key plot beats and the true ending/twist are clearly explained.';
 
 export const PLOT_RESPONSE_SCHEMA = {
@@ -642,7 +647,7 @@ export const PLOT_RESPONSE_SCHEMA = {
   properties: {
     plot: {
       type: 'STRING',
-      description: 'A cohesive, strictly accurate plot summary (2-4 sentences for short movies, 4-7 sentences for longer multi-scene movies) grounded in the actual camera backdrops, movements, 2D/3D text, speech, and SFX.',
+      description: 'A cohesive, strictly accurate plot summary (2-4 sentences for short movies, 4-7 sentences for longer multi-scene movies) grounded in the actual camera backdrops, movements, custom props, 2D/3D titles, speech, and SFX, without ever mentioning "shifting 3D text" or prop construction primitives.',
     },
   },
   required: ['plot'],
