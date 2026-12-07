@@ -1338,7 +1338,7 @@ export default function App() {
     color?: string
   ) => {
     if (!currentScene) return;
-    if (type === 'actor') return;
+    if (type === 'actor' || type === 'tdt') return;
     if (type === 'prop') {
       const targetProp = currentScene.props.find((p) => p.id === id);
       if (

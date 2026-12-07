@@ -1733,7 +1733,6 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
           )}
 
           {renderRotationControls(selectedTdt.id, 'tdt')}
-          {renderColorControls(selectedTdt.id, 'tdt')}
           {/* Stretch & Squash only for 3D Word since Frame Timing is shown prominently above */}
           <div className="studio-well p-1.5 flex flex-col gap-1.5">
             <div className="flex items-center justify-between text-[10px]">
