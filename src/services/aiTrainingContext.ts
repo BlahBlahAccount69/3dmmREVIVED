@@ -24,6 +24,7 @@ export interface CatalogSummaryPayload {
     category: 'sfx' | 'music' | 'speech';
     sourceLabel?: string;
     isMidi?: boolean;
+    userProvided?: boolean;
   }[];
 }
 

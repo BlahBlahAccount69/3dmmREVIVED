@@ -242,6 +242,14 @@ async function generateWithFallback(
     sounds: [...surfedSoundSummaries, ...(catalogSummary.sounds || [])],
   };
 
+  const userProvidedSounds = (catalogSummary.sounds || []).filter((s) => s.userProvided);
+  const userSentHint =
+    userProvidedSounds.length > 0
+      ? ` USER-PROVIDED MIDIs, SOUNDS & VOICES ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
+          .map((s) => `"${s.name}" (${s.isMidi ? 'MIDI' : s.category})`)
+          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues (put user MIDIs/music with loop:true at scene frames, user SFX on matching action frames, and user speech/voice clips directly in scenes[].audioCues instead of ttsVoices).`
+      : '';
+
   const surfedHint =
     surfedAudioItems.length > 0
       ? ` Freshly web-surfed audio ready for this movie (NO VOICES): MIDIs=[${surfedAudioItems
@@ -266,6 +274,7 @@ async function generateWithFallback(
     topMatchedTrainedMovies: matchedMovieNames,
     trainingDirective:
       'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.' +
+      userSentHint +
       surfedHint,
     catalogSummary: effectiveCatalogSummary,
   });

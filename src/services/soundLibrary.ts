@@ -16,6 +16,14 @@ export interface CatalogSoundItem {
   sourceLabel?: string;
 }
 
+export interface ValidatedAudioImportResult {
+  name: string;
+  category: 'sfx' | 'speech' | 'music';
+  audioData: string;
+  midiData?: string;
+  isMidi: boolean;
+}
+
 export interface Sapi4VoicePreset {
   id: string;
   label: string;
@@ -1104,7 +1112,11 @@ class Sound3DMMManager {
   public async bitcrushAudioBlob(blob: Blob, maxSeconds = 30.0): Promise<string> {
     const ctx = this.ensureCtx();
     const arrayBuffer = await blob.arrayBuffer();
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+    const bytes = new Uint8Array(arrayBuffer);
+    const audioBuffer = await decodeWavBytesToAudioBuffer(ctx, bytes);
+    if (!audioBuffer || audioBuffer.length <= 0 || audioBuffer.duration <= 0) {
+      throw new Error('Decoded audio stream is empty.');
+    }
 
     if (this.clearAudio) {
       const clearWavBlob = await encodeClearAudioBufferToWav(audioBuffer, maxSeconds);
@@ -1455,4 +1467,148 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+const ALLOWED_MIDI_EXTENSIONS = new Set(['.mid', '.midi', '.rmi', '.kar', '.smf']);
+const ALLOWED_MIDI_MIMES = new Set([
+  'audio/midi',
+  'audio/x-midi',
+  'audio/mid',
+  'application/x-midi',
+  'audio/sp-midi',
+]);
+const ALLOWED_AUDIO_EXTENSIONS = new Set([
+  '.wav',
+  '.wave',
+  '.mp3',
+  '.mp2',
+  '.mp1',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.m4a',
+  '.mp4a',
+  '.aac',
+  '.flac',
+  '.webm',
+  '.weba',
+  '.wma',
+  '.aif',
+  '.aiff',
+  '.aifc',
+  '.caf',
+  '.amr',
+  '.awb',
+  '.3gp',
+  '.3gpp',
+  '.spx',
+  '.au',
+  '.snd',
+  '.wv',
+  '.ape',
+  '.alac',
+  '.mka',
+  '.m4b',
+  '.m4r',
+  '.ac3',
+  '.dts',
+]);
+
+function extractSmfMidiBytesIfValid(bytes: Uint8Array): Uint8Array | null {
+  if (bytes.length < 14) return null;
+  if (bytes[0] === 0x4d && bytes[1] === 0x54 && bytes[2] === 0x68 && bytes[3] === 0x64) {
+    return bytes;
+  }
+  // RIFF RMID wrapper: RIFF....RMID containing MThd chunk
+  if (
+    bytes.length >= 26 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x52 &&
+    bytes[9] === 0x4d &&
+    bytes[10] === 0x49 &&
+    bytes[11] === 0x44
+  ) {
+    const scanLimit = Math.min(bytes.length - 14, 128);
+    for (let i = 12; i <= scanLimit; i++) {
+      if (bytes[i] === 0x4d && bytes[i + 1] === 0x54 && bytes[i + 2] === 0x68 && bytes[i + 3] === 0x64) {
+        return bytes.subarray(i);
+      }
+    }
+  }
+  return null;
+}
+
+export async function importAudioOrMidiFile(
+  file: File,
+  chosenCategory: 'sfx' | 'speech' | 'music',
+  maxSeconds = 45.0
+): Promise<ValidatedAudioImportResult> {
+  if (!file || file.size <= 0) {
+    throw new Error(`Cannot import "${file?.name || 'file'}". The file is empty.`);
+  }
+
+  const extMatch = file.name.match(/\.[a-z0-9]+$/i);
+  const ext = extMatch ? extMatch[0].toLowerCase() : '';
+  const mime = (file.type || '').toLowerCase().split(';')[0].trim();
+
+  const isMidiExt = ALLOWED_MIDI_EXTENSIONS.has(ext);
+  const isMidiMime = ALLOWED_MIDI_MIMES.has(mime);
+  const isAudioExt = ALLOWED_AUDIO_EXTENSIONS.has(ext);
+  const isAudioMime = mime.startsWith('audio/');
+  const isDisallowedVideoMime =
+    mime.startsWith('video/') && ext !== '.webm' && ext !== '.ogg' && ext !== '.3gp';
+  const isDisallowedNonAudioMime =
+    mime.startsWith('image/') ||
+    mime.startsWith('text/') ||
+    mime.startsWith('font/') ||
+    mime.startsWith('model/') ||
+    isDisallowedVideoMime;
+
+  if (isDisallowedNonAudioMime || (!isMidiExt && !isMidiMime && !isAudioExt && !isAudioMime)) {
+    throw new Error(
+      `Cannot import "${file.name}". Only WAV, MP3, OGG, MID/MIDI, or other audio files can be imported.`
+    );
+  }
+
+  if (isMidiExt || isMidiMime) {
+    const ab = await file.arrayBuffer();
+    const smfBytes = extractSmfMidiBytesIfValid(new Uint8Array(ab));
+    if (!smfBytes) {
+      throw new Error(
+        `Cannot import "${file.name}". It is not a valid MIDI (.mid / .midi) file.`
+      );
+    }
+    const midiData = `data:audio/midi;base64,${bytesToBase64(smfBytes)}`;
+    const cleanName = ext ? file.name.slice(0, -ext.length).trim() || 'Custom MIDI' : file.name;
+    return {
+      name: cleanName,
+      category: 'music',
+      audioData: '',
+      midiData,
+      isMidi: true,
+    };
+  }
+
+  let dataUrl: string;
+  try {
+    dataUrl = await sound3DMM.bitcrushAudioBlob(file, maxSeconds);
+  } catch {
+    throw new Error(
+      `Cannot import "${file.name}". Only valid WAV, MP3, OGG, MID/MIDI, and other playable audio files can be imported.`
+    );
+  }
+
+  const cleanBase =
+    (ext && isAudioExt ? file.name.slice(0, -ext.length).trim() : file.name) || 'Custom Audio';
+  const suffix = sound3DMM.getClearAudio() ? '(Clear WAV)' : '(3DMM)';
+  return {
+    name: `${cleanBase} ${suffix}`,
+    category: chosenCategory,
+    audioData: dataUrl,
+    isMidi: false,
+  };
+}
+
 export const sound3DMM = new Sound3DMMManager();
+

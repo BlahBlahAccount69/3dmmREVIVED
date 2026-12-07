@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ImportedAudioCue, Movie } from '../types/movie';
-import { CatalogSoundItem, sound3DMM } from '../services/soundLibrary';
+import { CatalogSoundItem, importAudioOrMidiFile, sound3DMM } from '../services/soundLibrary';
 import {
   inferCueCategory,
   isCustomAudioCue,
@@ -34,15 +34,6 @@ interface SectionCustomSound {
 }
 
 const MAX_RECORD_SECONDS = 30;
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(String(reader.result));
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
 
 export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   currentFrame,
@@ -278,48 +269,34 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     setIsProcessing(true);
     setErrorMsg(null);
     try {
-      const lower = file.name.toLowerCase();
-      const isMidiUpload = lower.endsWith('.mid') || lower.endsWith('.midi');
-      if (isMidiUpload) {
-        const midiDataUrl = await readFileAsDataUrl(file);
-        const cleanName = file.name.replace(/\.(midi?|wav|mp3|ogg|webm|m4a)$/i, '') || 'Custom MIDI';
-        const cue: ImportedAudioCue = {
-          id: 'snd_' + Math.random().toString(36).substring(2, 9),
-          frame: currentFrame,
-          filename: cleanName,
-          audioData: '',
-          midiData: midiDataUrl,
-          isMidi: true,
-          category: 'music',
-          isCustomAudio: true,
-          loop: true,
-        };
-        setSavedCustomSounds(upsertCustomSoundInStorage(cue));
-        onAddAudioCue(cue);
-        void sound3DMM.playMidiDataUrl(midiDataUrl, false);
-        onClose();
-        return;
-      }
-
-      // Format audio as 44.1kHz 16-bit PCM WAV when Clear Sounds & Voices is ON, or authentic 11,025 Hz 3DMM ADPCM when OFF
-      const dataUrl = await sound3DMM.bitcrushAudioFile(file);
-      const cleanBase = file.name.replace(/\.(wav|mp3|ogg|webm|m4a|aac|flac)$/i, '') || file.name;
+      const imported = await importAudioOrMidiFile(file, importCategory, 45.0);
       const cue: ImportedAudioCue = {
         id: 'snd_' + Math.random().toString(36).substring(2, 9),
         frame: currentFrame,
-        filename: `${cleanBase} ${clearAudio ? '(Clear WAV)' : '(3DMM)'}`,
-        audioData: dataUrl,
-        category: importCategory,
+        filename: imported.name,
+        audioData: imported.audioData,
+        ...(imported.midiData ? { midiData: imported.midiData } : {}),
+        isMidi: imported.isMidi,
+        category: imported.category,
         isCustomAudio: true,
-        ...(importCategory === 'music' ? { loop: true } : {}),
+        ...(imported.category === 'music' ? { loop: true } : {}),
       };
       setSavedCustomSounds(upsertCustomSoundInStorage(cue));
       onAddAudioCue(cue);
-      void sound3DMM.playBase64Audio('preview', dataUrl);
+      if (imported.isMidi && imported.midiData) {
+        void sound3DMM.playMidiDataUrl(imported.midiData, false);
+      } else if (imported.audioData) {
+        void sound3DMM.playBase64Audio('preview', imported.audioData);
+      }
       onClose();
-    } catch {
-      setErrorMsg('Could not decode audio file. Please pick a valid WAV, MP3, OGG, or MIDI.');
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Cannot import file. Only WAV, MP3, OGG, MID/MIDI, or other audio files can be imported.'
+      );
     } finally {
+      e.target.value = '';
       setIsProcessing(false);
     }
   };
@@ -722,11 +699,10 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                     ? clearAudio
                       ? 'Converting to 44,100 Hz 16-bit Clear WAV...'
                       : 'Formatting to 11,025 Hz 3DMM ADPCM...'
-                    : 'Click to choose audio or .mid file'}
+                    : 'Click to choose any audio or MIDI file (WAV, MP3, OGG, MID...)'}
                 </span>
                 <input
                   type="file"
-                  accept="audio/*,.mid,.midi"
                   disabled={isProcessing}
                   onChange={handleFileChange}
                   className="hidden"

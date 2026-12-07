@@ -28,13 +28,17 @@ import {
 } from './services/threeDmmEngine';
 import { loadOfficial3mmMovie, OFFICIAL_SAMPLE_MOVIES } from './services/movie3mmParser';
 import { exportMovieTo3mmBytes } from './services/movie3mmWriter';
-import { CatalogSoundItem, sound3DMM } from './services/soundLibrary';
-import { generateAiMovie, generatePlotForMovie } from './services/aiMovieGenerator';
+import { CatalogSoundItem, importAudioOrMidiFile, sound3DMM } from './services/soundLibrary';
+import { generateAiMovie, generatePlotForMovie, UserAiAudioInput } from './services/aiMovieGenerator';
 import {
   clearWatchedMovieStorage,
   inferCueCategory,
+  isCustomAudioCue,
+  loadCustomSoundsFromStorage,
   loadWatchedMovieFromStorage,
   saveWatchedMovieToStorage,
+  StoredCustomSound,
+  upsertCustomSoundInStorage,
 } from './services/watchedMovieStorage';
 import {
   LivePlayheadState,
@@ -51,7 +55,7 @@ import { ActorPropPanel, isColorablePrimitiveProp } from './components/ActorProp
 import { TimelineBar } from './components/TimelineBar';
 import { AudioImportModal } from './components/AudioImportModal';
 import { assetUrl } from './utils/assetUrl';
-import { BookOpen, FilePlus, Film, FolderOpen, RefreshCw, Save, Settings, Sparkles, X } from 'lucide-react';
+import { BookOpen, FilePlus, Film, FolderOpen, Play, RefreshCw, Save, Settings, Sparkles, Upload, X } from 'lucide-react';
 
 export default function App() {
   const [restoredWatchedMovie] = useState<Movie | null>(() => loadWatchedMovieFromStorage());
@@ -100,6 +104,11 @@ export default function App() {
   const [showSamplesModal, setShowSamplesModal] = useState(false);
   const [showAiModal, setShowAiModal] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
+  const [aiAttachedAudio, setAiAttachedAudio] = useState<UserAiAudioInput[]>([]);
+  const [aiUploadCategory, setAiUploadCategory] = useState<'sfx' | 'speech' | 'music'>('sfx');
+  const [isUploadingAiAudio, setIsUploadingAiAudio] = useState(false);
+  const [aiAudioError, setAiAudioError] = useState<string | null>(null);
+  const [aiSavedAudioList, setAiSavedAudioList] = useState<StoredCustomSound[]>([]);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [isGeneratingPlot, setIsGeneratingPlot] = useState(false);
@@ -1908,6 +1917,134 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (showAiModal) {
+      setAiSavedAudioList(loadCustomSoundsFromStorage());
+      setAiAudioError(null);
+    }
+  }, [showAiModal]);
+
+  const aiQuickPickAudio = React.useMemo(() => {
+    const byKey = new Map<string, UserAiAudioInput & { id: string }>();
+    for (const sc of movie.scenes) {
+      for (const cue of sc.audios) {
+        if (!isCustomAudioCue(cue)) continue;
+        const audioData = cue.audioData || cue.playlist?.find((p) => p.audioData)?.audioData || '';
+        const midiData = cue.midiData || cue.playlist?.find((p) => p.midiData)?.midiData;
+        if (!audioData && !midiData) continue;
+        const cat = inferCueCategory(cue);
+        const name = (cue.filename || (cat === 'music' ? 'Custom MIDI' : cat === 'speech' ? 'Custom Voice' : 'Custom SFX')).trim();
+        const key = `${cat}::${name.toLowerCase()}`;
+        if (!byKey.has(key)) {
+          byKey.set(key, {
+            id: cue.id,
+            name,
+            category: cat,
+            audioData,
+            ...(midiData ? { midiData } : {}),
+            isMidi: Boolean(cue.isMidi || midiData),
+          });
+        }
+      }
+    }
+    for (const item of aiSavedAudioList) {
+      const key = `${item.category}::${item.name.trim().toLowerCase()}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          id: item.id,
+          name: item.name,
+          category: item.category,
+          audioData: item.audioData,
+          ...(item.midiData ? { midiData: item.midiData } : {}),
+          isMidi: Boolean(item.isMidi || item.midiData),
+        });
+      }
+    }
+    return Array.from(byKey.values());
+  }, [movie, aiSavedAudioList]);
+
+  const handleAiAudioFilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+    setIsUploadingAiAudio(true);
+    setAiAudioError(null);
+    const errors: string[] = [];
+    const added: UserAiAudioInput[] = [];
+    try {
+      for (const file of files) {
+        try {
+          const imported = await importAudioOrMidiFile(file, aiUploadCategory, 45.0);
+          const id = 'aiaud_' + Math.random().toString(36).substring(2, 9);
+          const entry: UserAiAudioInput = {
+            id,
+            name: imported.name,
+            category: imported.category,
+            audioData: imported.audioData,
+            ...(imported.midiData ? { midiData: imported.midiData } : {}),
+            isMidi: imported.isMidi,
+          };
+          added.push(entry);
+          setAiSavedAudioList(
+            upsertCustomSoundInStorage({
+              id,
+              frame: 0,
+              filename: imported.name,
+              audioData: imported.audioData,
+              ...(imported.midiData ? { midiData: imported.midiData } : {}),
+              isMidi: imported.isMidi,
+              category: imported.category,
+              isCustomAudio: true,
+              loop: imported.category === 'music',
+            })
+          );
+        } catch (err: unknown) {
+          errors.push(
+            err instanceof Error ? err.message : `Cannot import "${file.name}".`
+          );
+        }
+      }
+      if (added.length > 0) {
+        setAiAttachedAudio((prev) => {
+          const seen = new Set(prev.map((x) => `${x.category}::${x.name.toLowerCase()}`));
+          const next = [...prev];
+          for (const a of added) {
+            const k = `${a.category}::${a.name.toLowerCase()}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              next.push(a);
+            }
+          }
+          return next;
+        });
+      }
+      if (errors.length > 0) {
+        setAiAudioError(errors[0]);
+      }
+    } finally {
+      e.target.value = '';
+      setIsUploadingAiAudio(false);
+    }
+  };
+
+  const handleToggleQuickAttachAiAudio = (item: UserAiAudioInput & { id: string }) => {
+    const key = `${item.category}::${item.name.trim().toLowerCase()}`;
+    setAiAttachedAudio((prev) => {
+      const exists = prev.some((x) => `${x.category}::${x.name.trim().toLowerCase()}` === key);
+      if (exists) {
+        return prev.filter((x) => `${x.category}::${x.name.trim().toLowerCase()}` !== key);
+      }
+      return [...prev, item];
+    });
+  };
+
+  const handlePreviewAiAudio = (item: UserAiAudioInput) => {
+    if (item.isMidi && item.midiData) {
+      void sound3DMM.playMidiDataUrl(item.midiData, false);
+    } else if (item.audioData) {
+      void sound3DMM.playBase64Audio(`ai_prev_${item.name}`, item.audioData, false);
+    }
+  };
+
   const handleGenerateAiMovie = async () => {
     if (isGeneratingAi || isImportingMovie) return;
     setAiError(null);
@@ -1918,6 +2055,7 @@ export default function App() {
         prompt: aiPrompt,
         catalog,
         soundCatalog,
+        userAudioAssets: aiAttachedAudio,
       });
       setStatusMessage(`Preloading all scenes & cast for "${generated.title}"...`);
       await preloadMovieAssets(generated, (done, total) => {
@@ -2471,6 +2609,150 @@ export default function App() {
               ))}
             </div>
 
+            {/* Send MIDIs, Sounds & Voices directly to AI */}
+            <div className="studio-well p-2.5 flex flex-col gap-2 border border-purple-700/70">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-bold text-amber-200 text-[11px]">
+                  Send MIDIs, Sounds &amp; Voices to AI (Optional):
+                </span>
+                {aiAttachedAudio.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isGeneratingAi}
+                    onClick={() => setAiAttachedAudio([])}
+                    className="text-[10px] text-rose-300 hover:text-rose-200 underline disabled:opacity-45"
+                  >
+                    Clear ({aiAttachedAudio.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[10px] text-purple-300">Type for uploads:</span>
+                {(['sfx', 'speech', 'music'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    disabled={isGeneratingAi || isUploadingAiAudio}
+                    onClick={() => setAiUploadCategory(cat)}
+                    className={`px-2 py-0.5 text-[10px] font-bold ${
+                      aiUploadCategory === cat
+                        ? 'bg-[#6b36c4] border border-amber-300 text-white'
+                        : 'studio-btn text-purple-200'
+                    }`}
+                  >
+                    {cat === 'speech' ? '💬 Voice' : cat === 'sfx' ? '🔊 Sound (SFX)' : '🎵 Music'}
+                  </button>
+                ))}
+                <label className="studio-btn cursor-pointer px-2.5 py-1 text-[10px] font-bold text-amber-200 flex items-center gap-1 ml-auto">
+                  <Upload size={11} />
+                  <span>{isUploadingAiAudio ? 'Checking Audio...' : '+ Upload Audio / MIDI'}</span>
+                  <input
+                    type="file"
+                    multiple
+                    disabled={isGeneratingAi || isUploadingAiAudio}
+                    onChange={(e) => void handleAiAudioFilesUpload(e)}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {aiAudioError && (
+                <div className="bg-rose-950/80 border border-rose-500 px-2 py-1 text-[10px] text-rose-200">
+                  {aiAudioError}
+                </div>
+              )}
+
+              {aiAttachedAudio.length > 0 && (
+                <div className="flex flex-col gap-1 max-h-28 overflow-y-auto pr-0.5">
+                  {aiAttachedAudio.map((item, idx) => (
+                    <div
+                      key={`${item.name}_${idx}`}
+                      className="flex items-center gap-1.5 bg-[#2a124a]/80 border border-purple-700/70 px-2 py-1 text-[10px]"
+                    >
+                      <span className="shrink-0">
+                        {item.isMidi ? '🎹 MIDI' : item.category === 'speech' ? '💬 Voice' : item.category === 'music' ? '🎵 Music' : '🔊 SFX'}
+                      </span>
+                      <span className="flex-1 truncate font-semibold text-amber-100" title={item.name}>
+                        {item.name}
+                      </span>
+                      {!item.isMidi && (
+                        <select
+                          aria-label={`Category for ${item.name}`}
+                          value={item.category}
+                          disabled={isGeneratingAi}
+                          onChange={(e) => {
+                            const nextCat = e.target.value as 'sfx' | 'speech' | 'music';
+                            setAiAttachedAudio((prev) =>
+                              prev.map((x, j) => (j === idx ? { ...x, category: nextCat } : x))
+                            );
+                          }}
+                          className="bg-[#1b0933] border border-purple-600 text-[10px] px-1 py-0.5 text-purple-100"
+                        >
+                          <option value="sfx">SFX</option>
+                          <option value="speech">Voice</option>
+                          <option value="music">Music</option>
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewAiAudio(item)}
+                        className="studio-btn px-1.5 py-0.5 text-emerald-200"
+                        title="Preview"
+                      >
+                        <Play size={10} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isGeneratingAi}
+                        onClick={() =>
+                          setAiAttachedAudio((prev) => prev.filter((_, j) => j !== idx))
+                        }
+                        className="studio-btn px-1.5 py-0.5 text-rose-300"
+                        title="Remove from AI"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {aiQuickPickAudio.length > 0 && (
+                <div className="flex flex-col gap-1 pt-1 border-t border-purple-800/60">
+                  <span className="text-[10px] text-purple-300">
+                    Click to attach Saved / Movie MIDIs, Sounds &amp; Voices:
+                  </span>
+                  <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                    {aiQuickPickAudio.map((item) => {
+                      const key = `${item.category}::${item.name.trim().toLowerCase()}`;
+                      const selected = aiAttachedAudio.some(
+                        (x) => `${x.category}::${x.name.trim().toLowerCase()}` === key
+                      );
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          disabled={isGeneratingAi}
+                          onClick={() => handleToggleQuickAttachAiAudio(item)}
+                          className={`px-1.5 py-0.5 text-[10px] truncate max-w-[180px] ${
+                            selected
+                              ? 'bg-emerald-700 border border-emerald-300 text-white font-bold'
+                              : 'studio-btn text-purple-200'
+                          }`}
+                          title={item.name}
+                        >
+                          {selected ? '✓ ' : '+ '}
+                          {item.isMidi ? '🎹 ' : item.category === 'speech' ? '💬 ' : item.category === 'music' ? '🎵 ' : '🔊 '}
+                          {item.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {aiError && (
               <div className="bg-rose-950/80 border border-rose-500 px-2.5 py-2 text-[11px] text-rose-200">
                 {aiError}
@@ -2493,7 +2775,13 @@ export default function App() {
                 className="bg-gradient-to-b from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 disabled:opacity-55 border-t-2 border-l-2 border-amber-200 border-r-2 border-b-2 border-r-orange-950 border-b-orange-950 px-3.5 py-1.5 font-bold flex items-center gap-1.5 text-[#1a0a2e] shadow"
               >
                 <Sparkles size={13} />
-                <span>{isGeneratingAi ? 'Directing Movie...' : 'Generate Movie'}</span>
+                <span>
+                  {isGeneratingAi
+                    ? 'Directing Movie...'
+                    : aiAttachedAudio.length > 0
+                    ? `Generate Movie (${aiAttachedAudio.length} Audio)`
+                    : 'Generate Movie'}
+                </span>
               </button>
             </div>
           </div>

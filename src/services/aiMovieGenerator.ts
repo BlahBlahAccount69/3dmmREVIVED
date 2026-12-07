@@ -1707,6 +1707,14 @@ async function requestDirectGeminiFallback(
     directorName,
   });
 
+  const userProvidedSounds = (catalogSummary.sounds || []).filter((s) => s.userProvided);
+  const userSentHint =
+    userProvidedSounds.length > 0
+      ? ` USER-PROVIDED MIDIs, SOUNDS & VOICES ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
+          .map((s) => `"${s.name}" (${s.isMidi ? 'MIDI' : s.category})`)
+          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues!`
+      : '';
+
   const userMessage = JSON.stringify({
     storyIdea:
       trimmedPrompt.length > 0
@@ -1719,7 +1727,8 @@ async function requestDirectGeminiFallback(
     trainedCorpusCount: corpus?.movies.length ?? 0,
     topMatchedTrainedMovies: matchedMovieNames,
     trainingDirective:
-      'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.',
+      'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.' +
+      userSentHint,
     catalogSummary,
   });
 
@@ -3058,19 +3067,61 @@ function onlineAssetsToCatalogItems(items: OnlineAudioApiItem[], cnoBase = 99000
   return out;
 }
 
+export interface UserAiAudioInput {
+  id?: string;
+  name: string;
+  category: 'sfx' | 'speech' | 'music';
+  audioData: string;
+  midiData?: string;
+  isMidi?: boolean;
+}
+
+type AiSoundItem = CatalogSoundItem & {
+  userProvided?: boolean;
+  userAudioData?: string;
+  userMidiData?: string;
+};
+
 export async function generateAiMovie(options: {
   prompt: string;
   catalog: ThreeDmmCatalog;
   soundCatalog: CatalogSoundItem[];
   directorName?: string;
+  userAudioAssets?: UserAiAudioInput[];
 }): Promise<Movie> {
-  const { prompt, catalog, soundCatalog, directorName } = options;
+  const { prompt, catalog, soundCatalog, directorName, userAudioAssets } = options;
   if (catalog.scenes.length === 0 || catalog.actors.length === 0) {
     throw new Error('3D Movie Maker catalog is still loading. Please wait a moment and try again.');
   }
 
-  // Send only authentic built-in SOUND.3TH sounds from client; server's Gemini web-surfing adds fresh online MIDIs & SFX for this movie
-  const pickedSounds = pickCuratedSounds(prompt, soundCatalog);
+  // Convert explicitly user-sent MIDIs, sounds & voices into prioritized AI sound items (never auto-leaked from prior movies)
+  const userSoundItems: AiSoundItem[] = (userAudioAssets || [])
+    .filter((u) => Boolean(u && u.name && (u.audioData || u.midiData)))
+    .map((u, idx) => {
+      const isMidi = Boolean(u.isMidi || u.midiData);
+      const cat: 'sfx' | 'speech' | 'music' = isMidi ? 'music' : u.category;
+      return {
+        cno: 880000 + idx,
+        msndCno: -1,
+        name: u.name.trim(),
+        category: cat,
+        isMidi,
+        sourceLabel: isMidi
+          ? 'User Sent MIDI (REQUIRED)'
+          : cat === 'speech'
+          ? 'User Sent Voice (REQUIRED)'
+          : cat === 'music'
+          ? 'User Sent Music (REQUIRED)'
+          : 'User Sent SFX (REQUIRED)',
+        userProvided: true,
+        userAudioData: u.audioData || undefined,
+        userMidiData: u.midiData || undefined,
+      };
+    });
+
+  // Built-in SOUND.3TH sounds + user-explicitly-sent items (server's Gemini web-surfing also adds fresh online MIDIs & SFX)
+  const basePickedSounds: AiSoundItem[] = pickCuratedSounds(prompt, soundCatalog);
+  const pickedSounds: AiSoundItem[] = [...userSoundItems, ...basePickedSounds];
 
   const specialPropActions: Record<string, string[]> = {};
   for (const p of catalog.props) {
@@ -3098,6 +3149,7 @@ export async function generateAiMovie(options: {
         category: s.category,
         ...(label ? { sourceLabel: label } : {}),
         ...(s.isMidi ? { isMidi: true } : {}),
+        ...(s.userProvided ? { userProvided: true } : {}),
       };
     }),
   };
@@ -3107,10 +3159,14 @@ export async function generateAiMovie(options: {
     catalogSummary,
     directorName
   );
-  const onlineSoundItems = onlineAssetsToCatalogItems(onlineAudioAssets, 990000);
-  const effectiveSoundCatalog: CatalogSoundItem[] = [...onlineSoundItems, ...soundCatalog];
+  const onlineSoundItems: AiSoundItem[] = onlineAssetsToCatalogItems(onlineAudioAssets, 990000);
+  const effectiveSoundCatalog: AiSoundItem[] = [
+    ...userSoundItems,
+    ...onlineSoundItems,
+    ...soundCatalog,
+  ];
   for (const s of onlineSoundItems) {
-    pickedSounds.unshift(s);
+    pickedSounds.splice(userSoundItems.length, 0, s);
   }
 
   const rawScenes = plan.scenes || [];
@@ -3186,15 +3242,20 @@ export async function generateAiMovie(options: {
   }
 
   // Spread freshly web-surfed MIDIs/SFX across scenes if Gemini left any surfed tracks unused
+  const userSentNameSet = new Set(userSoundItems.map((u) => u.name.toLowerCase()));
   if (onlineMidiUsed === 0 && onlineMidiPool.length > 0 && rawScenes.length > 0) {
-    for (let i = 0; i < Math.min(rawScenes.length, onlineMidiPool.length); i++) {
-      const sp = rawScenes[i];
+    let onlineIdx = 0;
+    for (let sIdx = 0; sIdx < rawScenes.length && onlineIdx < onlineMidiPool.length; sIdx++) {
+      const sp = rawScenes[sIdx];
       const audioList = (sp.audioCues = sp.audioCues || []);
+      if (audioList.some((ac) => userSentNameSet.has((ac.soundName || '').trim().toLowerCase()))) {
+        continue;
+      }
       const existingMidiIdx = audioList.findIndex((ac) => {
         const low = (ac.soundName || '').trim().toLowerCase();
         return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
       });
-      const onlineMidi = onlineMidiPool[i];
+      const onlineMidi = onlineMidiPool[onlineIdx++];
       if (existingMidiIdx >= 0) {
         audioList[existingMidiIdx].soundName = onlineMidi.name;
       } else {
@@ -3214,12 +3275,71 @@ export async function generateAiMovie(options: {
     }
   }
 
+  // Guarantee EVERY user-sent MIDI, sound, and voice is actually used inside the movie scenes
+  if (userSoundItems.length > 0 && rawScenes.length > 0) {
+    const usedUserNames = new Set<string>();
+    for (const sp of rawScenes) {
+      for (const ac of sp.audioCues || []) {
+        const low = (ac.soundName || '').trim().toLowerCase();
+        if (low) usedUserNames.add(low);
+      }
+    }
+
+    let userMusicSceneCursor = 0;
+    let userSfxSceneCursor = 0;
+    let userSpeechSceneCursor = 0;
+
+    for (const uItem of userSoundItems) {
+      const targetLow = uItem.name.toLowerCase();
+      if (usedUserNames.has(targetLow)) continue;
+
+      if (uItem.category === 'music') {
+        const sIdx = userMusicSceneCursor % rawScenes.length;
+        userMusicSceneCursor++;
+        const sp = rawScenes[sIdx];
+        const audioList = (sp.audioCues = sp.audioCues || []);
+        const replaceIdx = audioList.findIndex((ac) => {
+          const low = (ac.soundName || '').trim().toLowerCase();
+          if (userSentNameSet.has(low)) return false;
+          return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
+        });
+        if (replaceIdx >= 0) {
+          audioList[replaceIdx] = { frame: 0, soundName: uItem.name, loop: true };
+        } else {
+          audioList.unshift({ frame: 0, soundName: uItem.name, loop: true });
+        }
+        usedUserNames.add(targetLow);
+      } else if (uItem.category === 'speech') {
+        const sIdx = userSpeechSceneCursor % rawScenes.length;
+        userSpeechSceneCursor++;
+        const sp = rawScenes[sIdx];
+        const audioList = (sp.audioCues = sp.audioCues || []);
+        const dur = Math.max(12, sp.durationFrames || 54);
+        const f = Math.min(dur - 2, 4 + Math.floor(userSpeechSceneCursor / rawScenes.length) * 12);
+        audioList.push({ frame: f, soundName: uItem.name, loop: false });
+        usedUserNames.add(targetLow);
+      } else {
+        const sIdx = userSfxSceneCursor % rawScenes.length;
+        userSfxSceneCursor++;
+        const sp = rawScenes[sIdx];
+        const audioList = (sp.audioCues = sp.audioCues || []);
+        const dur = Math.max(12, sp.durationFrames || 54);
+        const beatFrame = Math.min(
+          dur - 2,
+          Math.max(2, Math.round(dur * 0.32) + Math.floor(userSfxSceneCursor / rawScenes.length) * 8)
+        );
+        audioList.push({ frame: beatFrame, soundName: uItem.name, loop: false });
+        usedUserNames.add(targetLow);
+      }
+    }
+  }
+
   // Parallel pre-hydration of TDT swatches, unique TMPLS.3CN templates, and all matched sounds (Online, SNDS, .3MM custom)
   const matchedActorsMap = new Map<string, CatalogActorItem>();
   const matchedPropsMap = new Map<string, CatalogPropItem>();
   const neededTmpls = new Set<number>();
-  const matchedSoundsByName = new Map<string, CatalogSoundItem>();
-  const neededSoundItems = new Map<number, CatalogSoundItem>();
+  const matchedSoundsByName = new Map<string, AiSoundItem>();
+  const neededSoundItems = new Map<number, AiSoundItem>();
 
   for (const sp of rawScenes) {
     for (const ap of sp.actors || []) {
@@ -3388,6 +3508,28 @@ export async function generateAiMovie(options: {
     loadTemplatesBatch(),
     ...Array.from(neededSoundItems.values()).map(async (item) => {
       try {
+        if (item.userProvided) {
+          if (item.isMidi && item.userMidiData) {
+            soundCache.set(item.cno, {
+              audioData: '',
+              midiData: item.userMidiData,
+              isMidi: true,
+              isCustomAudio: true,
+            });
+            return;
+          }
+          if (item.userAudioData) {
+            const finalAudioData = sound3DMM.getClearAudio()
+              ? await sound3DMM.upgradeAudioDataUrlToClear(item.userAudioData, 180.0)
+              : item.userAudioData;
+            soundCache.set(item.cno, {
+              audioData: finalAudioData,
+              isMidi: false,
+              isCustomAudio: true,
+            });
+            return;
+          }
+        }
         if (item.onlineDataUrl) {
           if (item.isMidi) {
             soundCache.set(item.cno, {
@@ -3893,12 +4035,16 @@ export async function generateAiMovie(options: {
         midiData: extracted.midiData,
         isMidi: match.isMidi || extracted.isMidi,
         isCustomAudio: Boolean(
-          extracted.isCustomAudio || match.midiFileUrl || match.sampleFile || match.onlineDataUrl
+          extracted.isCustomAudio ||
+            match.midiFileUrl ||
+            match.sampleFile ||
+            match.onlineDataUrl ||
+            match.userProvided
         ),
         category: match.category,
         loop: ac.loop ?? match.isMidi,
         ...(waitSpeech ? { waitForFinish: true } : {}),
-        ...(match.msndCno >= 0 && !match.sampleFile && !match.onlineDataUrl
+        ...(match.msndCno >= 0 && !match.sampleFile && !match.onlineDataUrl && !match.userProvided
           ? { msndCno: match.msndCno }
           : {}),
       });
