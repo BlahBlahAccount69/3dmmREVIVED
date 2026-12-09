@@ -8,6 +8,8 @@ import {
   buildGeminiMoviePlanSchema,
   buildSystemInstruction,
   type CatalogSummaryPayload,
+  extractCreditsRequested,
+  extractNoMidiPreference,
   extractRequestedActorCount,
   extractRequestedSceneCount,
   MODEL_FALLBACK_CHAIN,
@@ -195,6 +197,7 @@ async function generateWithFallback(
   const trimmedPrompt = (prompt || '').trim();
   const requestedSceneCount = extractRequestedSceneCount(trimmedPrompt);
   const requestedActorCount = extractRequestedActorCount(trimmedPrompt);
+  const noMidis = extractNoMidiPreference(trimmedPrompt);
   const targetSceneCount = requestedSceneCount ?? 8;
   const { corpusPromptText: corpusExemplars, matchedMovieNames } = selectFullTrainedCorpusContext(
     TRAINING_CORPUS,
@@ -203,12 +206,23 @@ async function generateWithFallback(
   );
   const schema = buildGeminiMoviePlanSchema(requestedSceneCount) as unknown as Schema;
 
+  const rawCatalogSounds = catalogSummary.sounds || [];
+  const userProvidedSounds = rawCatalogSounds.filter(
+    (s) => s.userProvided && (!noMidis || !s.isMidi)
+  );
+  const userMusicNames = userProvidedSounds
+    .filter((s) => s.category === 'music')
+    .map((s) => s.name);
+  const skipOnlineMidis = noMidis || userMusicNames.length > 0;
+
   const systemInstruction = buildSystemInstruction({
     prompt: trimmedPrompt,
     requestedSceneCount,
     requestedActorCount,
     corpusExemplars,
     directorName,
+    noMidis,
+    userMusicNames,
   });
 
   // Phase 1: Genuine Gemini Web Surfing for story-tailored MIDIs & non-voice SFX (BitMidi, VGMusic, MidiWorld, Wikimedia, Archive, Google Search)
@@ -221,11 +235,16 @@ async function generateWithFallback(
         client: surfClient,
         modelChain: MODEL_FALLBACK_CHAIN,
         timeoutMs: 24000,
+        skipMidis: skipOnlineMidis,
       });
       if (surfedAudioItems.length > 0) break;
     } catch (surfErr) {
       console.warn(`Web-surfing phase failed on key #${keyIdx + 1}:`, surfErr);
     }
+  }
+
+  if (skipOnlineMidis) {
+    surfedAudioItems = surfedAudioItems.filter((it) => !it.isMidi && it.category !== 'music');
   }
 
   const surfedSoundSummaries = surfedAudioItems.map((it) => ({
@@ -237,25 +256,46 @@ async function generateWithFallback(
     ...(it.isMidi ? { isMidi: true } : {}),
   }));
 
+  const filteredCatalogSounds = rawCatalogSounds.filter((s) => {
+    if (noMidis && s.isMidi) return false;
+    if (userMusicNames.length > 0 && !s.userProvided && s.category === 'music') return false;
+    return true;
+  });
+
   const effectiveCatalogSummary: CatalogSummaryPayload = {
     ...catalogSummary,
-    sounds: [...surfedSoundSummaries, ...(catalogSummary.sounds || [])],
+    sounds: [...surfedSoundSummaries, ...filteredCatalogSounds],
   };
 
-  const userProvidedSounds = (catalogSummary.sounds || []).filter((s) => s.userProvided);
   const userSentHint =
     userProvidedSounds.length > 0
-      ? ` USER-PROVIDED MIDIs, SOUNDS & VOICES ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
+      ? ` USER-PROVIDED AUDIO ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
           .map((s) => `"${s.name}" (${s.isMidi ? 'MIDI' : s.category})`)
-          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues (put user MIDIs/music with loop:true at scene frames, user SFX on matching action frames, and user speech/voice clips directly in scenes[].audioCues instead of ttsVoices).`
+          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues (${
+          userMusicNames.length > 0
+            ? 'use ONLY the user music tracks for scene music at frame 0 with loop:true and NEVER add stock/web MIDIs, '
+            : ''
+        }put user SFX on matching action frames, and user speech/voice clips directly in scenes[].audioCues instead of ttsVoices).`
       : '';
+
+  const noMidiHint = noMidis
+    ? ' CRITICAL AUDIO RULE: The user requested NO MIDIs. NEVER add any MIDI track (isMidi: true) to scenes[].audioCues!'
+    : '';
+
+  const creditsHint = extractCreditsRequested(trimmedPrompt)
+    ? ' CRITICAL CREDITS RULE: The user requested END CREDITS. Put REAL multi-line scrolling 2D credits in scenes[].textBoxes (isScrolling:true, placement:"credits", startFrame:0, endFrame:durationFrames) — NEVER emit a voice saying "The credits begin to roll"!'
+    : '';
 
   const surfedHint =
     surfedAudioItems.length > 0
-      ? ` Freshly web-surfed audio ready for this movie (NO VOICES): MIDIs=[${surfedAudioItems
-          .filter((x) => x.isMidi)
-          .map((x) => x.name)
-          .join(', ') || 'none'}], SFX=[${surfedAudioItems
+      ? ` Freshly web-surfed audio ready for this movie (NO VOICES): MIDIs=[${
+          skipOnlineMidis
+            ? 'none'
+            : surfedAudioItems
+                .filter((x) => x.isMidi)
+                .map((x) => x.name)
+                .join(', ') || 'none'
+        }], SFX=[${surfedAudioItems
           .filter((x) => !x.isMidi)
           .map((x) => x.name)
           .join(', ') || 'none'}]. Prefer placing these exact sound names into scenes[].audioCues!`
@@ -273,7 +313,9 @@ async function generateWithFallback(
     trainedCorpusCount: TRAINING_CORPUS?.movies.length ?? 0,
     topMatchedTrainedMovies: matchedMovieNames,
     trainingDirective:
-      'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.' +
+      'You have been trained on all 46 .3MM movies (animation grammar, camera cuts, multi-beat actor action chains, keyframe blocking, animated props, 3D titles, scrolling credits, and audio cues). Follow EVERY instruction in storyIdea visibly on screen and animate every scene richly.' +
+      noMidiHint +
+      creditsHint +
       userSentHint +
       surfedHint,
     catalogSummary: effectiveCatalogSummary,
@@ -332,6 +374,8 @@ async function generateWithFallback(
                   requestedActorCount,
                   corpusExemplars,
                   directorName,
+                  noMidis,
+                  userMusicNames,
                 }),
                 responseMimeType: 'application/json',
                 responseSchema: extSchema,

@@ -34,6 +34,8 @@ import {
   buildGeminiMoviePlanSchema,
   buildSystemInstruction,
   CatalogSummaryPayload,
+  extractCreditsRequested,
+  extractNoMidiPreference,
   extractRequestedActorCount,
   extractRequestedSceneCount,
   MODEL_FALLBACK_CHAIN,
@@ -1481,7 +1483,7 @@ export function refineTrained3dmmChoreography(
           }
         }
         ap.actionSegments = nextSegs;
-      } else if (!allowSlowUser && distinctNonRestCount <= 1 && span >= 24) {
+      } else if (!allowSlowUser && distinctNonRestCount <= 1 && span >= 14) {
         // Case B & C: Moving actors missing post-stop acting OR stationary statues stuck on 1 action
         // Stagger crowd entrances on dense casts when safe
         const hasEarlySpeech = speechEvents.some((ev) => ev.frame <= 6);
@@ -1515,8 +1517,8 @@ export function refineTrained3dmmChoreography(
 
         const beatStart = moveEndF > effectiveStart ? moveEndF : effectiveStart + ((aIdx % 3) * 2);
         const avail = visEnd - beatStart;
-        if (avail >= 16) {
-          const step = Math.round(clamp(avail / 3.4, 7, 13));
+        if (avail >= 10) {
+          const step = Math.round(clamp(avail / 3.4, 5, 13));
           const merged = [...(ap.actionSegments || [])];
           const addIfClear = (f: number, act: string) => {
             if (f < effectiveStart || f >= visEnd) return;
@@ -1526,7 +1528,7 @@ export function refineTrained3dmmChoreography(
           };
           addIfClear(beatStart, motif[0]);
           addIfClear(beatStart + step, motif[1]);
-          if (avail >= 24) addIfClear(beatStart + step * 2, motif[2]);
+          if (avail >= 20) addIfClear(beatStart + step * 2, motif[2]);
           addIfClear(Math.min(visEnd - 2, beatStart + step * 3), 'At Rest');
           ap.actionSegments = merged.sort((a, b) => a.frame - b.frame);
         }
@@ -1691,6 +1693,7 @@ async function requestDirectGeminiFallback(
   const trimmedPrompt = (prompt || '').trim();
   const requestedSceneCount = extractRequestedSceneCount(trimmedPrompt);
   const requestedActorCount = extractRequestedActorCount(trimmedPrompt);
+  const noMidis = extractNoMidiPreference(trimmedPrompt);
   const targetSceneCount = requestedSceneCount ?? 8;
   const corpus = await loadStaticTrainingCorpus();
   const { corpusPromptText: corpusExemplars, matchedMovieNames } = selectFullTrainedCorpusContext(
@@ -1699,21 +1702,52 @@ async function requestDirectGeminiFallback(
     targetSceneCount
   );
   const schema = buildGeminiMoviePlanSchema(requestedSceneCount) as unknown as Record<string, unknown>;
+
+  const rawCatalogSounds = catalogSummary.sounds || [];
+  const userProvidedSounds = rawCatalogSounds.filter(
+    (s) => s.userProvided && (!noMidis || !s.isMidi)
+  );
+  const userMusicNames = userProvidedSounds
+    .filter((s) => s.category === 'music')
+    .map((s) => s.name);
+
+  const effectiveCatalogSummary: CatalogSummaryPayload = {
+    ...catalogSummary,
+    sounds: rawCatalogSounds.filter((s) => {
+      if (noMidis && s.isMidi) return false;
+      if (userMusicNames.length > 0 && !s.userProvided && s.category === 'music') return false;
+      return true;
+    }),
+  };
+
   const systemInstruction = buildSystemInstruction({
     prompt: trimmedPrompt,
     requestedSceneCount,
     requestedActorCount,
     corpusExemplars,
     directorName,
+    noMidis,
+    userMusicNames,
   });
 
-  const userProvidedSounds = (catalogSummary.sounds || []).filter((s) => s.userProvided);
   const userSentHint =
     userProvidedSounds.length > 0
-      ? ` USER-PROVIDED MIDIs, SOUNDS & VOICES ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
+      ? ` USER-PROVIDED AUDIO ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
           .map((s) => `"${s.name}" (${s.isMidi ? 'MIDI' : s.category})`)
-          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues!`
+          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues${
+          userMusicNames.length > 0
+            ? ' (use ONLY the user music tracks for scene music at frame 0 with loop:true and NEVER use stock MIDIs)'
+            : ''
+        }!`
       : '';
+
+  const noMidiHint = noMidis
+    ? ' CRITICAL AUDIO RULE: The user requested NO MIDIs. NEVER add any MIDI track (isMidi: true) to scenes[].audioCues!'
+    : '';
+
+  const creditsHint = extractCreditsRequested(trimmedPrompt)
+    ? ' CRITICAL CREDITS RULE: The user requested END CREDITS. Put REAL multi-line scrolling 2D credits in scenes[].textBoxes (isScrolling:true, placement:"credits", startFrame:0, endFrame:durationFrames) — NEVER emit a voice saying "The credits begin to roll"!'
+    : '';
 
   const userMessage = JSON.stringify({
     storyIdea:
@@ -1727,9 +1761,11 @@ async function requestDirectGeminiFallback(
     trainedCorpusCount: corpus?.movies.length ?? 0,
     topMatchedTrainedMovies: matchedMovieNames,
     trainingDirective:
-      'You have been sent ALL 46 trained 3DMM & 3dmmstudio movies in TRAINED_MOVIES_FULL_CORPUS (including every movie highlight, camera cut, actor keyframe path, multi-beat action chain, prop assembly, 3D title, caption, and MIDI/SFX track). Directly emulate their animation style, multi-beat action pacing, and audio cues.' +
+      'You have been trained on all 46 .3MM movies (animation grammar, camera cuts, multi-beat actor action chains, keyframe blocking, animated props, 3D titles, scrolling credits, and audio cues). Follow EVERY instruction in storyIdea visibly on screen and animate every scene richly.' +
+      noMidiHint +
+      creditsHint +
       userSentHint,
-    catalogSummary,
+    catalogSummary: effectiveCatalogSummary,
   });
 
   let lastErr: unknown;
@@ -1759,7 +1795,7 @@ async function requestDirectGeminiFallback(
             existingPlot: parsed.plot,
             existingSceneNames: parsed.scenes.map((s) => s.sceneName),
             instruction: `Continue this exact story seamlessly and generate AT LEAST ${missing} additional distinct scenes so total scenes reaches ${minimumDesiredScenes} or more (>6 scenes). Do NOT repeat existing scenes.`,
-            catalogSummary,
+            catalogSummary: effectiveCatalogSummary,
           });
           const extParsed = await callGeminiRestGenerate({
             apiKey,
@@ -1771,6 +1807,8 @@ async function requestDirectGeminiFallback(
               requestedActorCount,
               corpusExemplars,
               directorName,
+              noMidis,
+              userMusicNames,
             }),
             userMessage: extPrompt,
             schema: extSchema,
@@ -3094,9 +3132,12 @@ export async function generateAiMovie(options: {
     throw new Error('3D Movie Maker catalog is still loading. Please wait a moment and try again.');
   }
 
+  const noMidis = extractNoMidiPreference(prompt);
+
   // Convert explicitly user-sent MIDIs, sounds & voices into prioritized AI sound items (never auto-leaked from prior movies)
   const userSoundItems: AiSoundItem[] = (userAudioAssets || [])
     .filter((u) => Boolean(u && u.name && (u.audioData || u.midiData)))
+    .filter((u) => !noMidis || !(u.isMidi || u.midiData))
     .map((u, idx) => {
       const isMidi = Boolean(u.isMidi || u.midiData);
       const cat: 'sfx' | 'speech' | 'music' = isMidi ? 'music' : u.category;
@@ -3119,8 +3160,14 @@ export async function generateAiMovie(options: {
       };
     });
 
-  // Built-in SOUND.3TH sounds + user-explicitly-sent items (server's Gemini web-surfing also adds fresh online MIDIs & SFX)
-  const basePickedSounds: AiSoundItem[] = pickCuratedSounds(prompt, soundCatalog);
+  const userMusicItems = userSoundItems.filter((u) => u.category === 'music');
+
+  // Built-in SOUND.3TH sounds + user-explicitly-sent items (filter out MIDIs when noMidis, and hide stock music when user sent custom music)
+  const basePickedSounds: AiSoundItem[] = pickCuratedSounds(prompt, soundCatalog).filter((s) => {
+    if (noMidis && (s.isMidi || /\.midi?$/i.test(s.name))) return false;
+    if (userMusicItems.length > 0 && s.category === 'music') return false;
+    return true;
+  });
   const pickedSounds: AiSoundItem[] = [...userSoundItems, ...basePickedSounds];
 
   const specialPropActions: Record<string, string[]> = {};
@@ -3159,11 +3206,13 @@ export async function generateAiMovie(options: {
     catalogSummary,
     directorName
   );
-  const onlineSoundItems: AiSoundItem[] = onlineAssetsToCatalogItems(onlineAudioAssets, 990000);
+  const onlineSoundItems: AiSoundItem[] = onlineAssetsToCatalogItems(onlineAudioAssets, 990000).filter(
+    (s) => !(noMidis && (s.isMidi || s.category === 'music')) && !(userMusicItems.length > 0 && s.category === 'music')
+  );
   const effectiveSoundCatalog: AiSoundItem[] = [
     ...userSoundItems,
     ...onlineSoundItems,
-    ...soundCatalog,
+    ...soundCatalog.filter((s) => !(noMidis && (s.isMidi || /\.midi?$/i.test(s.name)))),
   ];
   for (const s of onlineSoundItems) {
     pickedSounds.splice(userSoundItems.length, 0, s);
@@ -3174,13 +3223,21 @@ export async function generateAiMovie(options: {
   diversifyAiMovieBlocking(rawScenes, prompt);
   refineTrained3dmmChoreography(rawScenes, prompt, catalog.scenes, effectiveSoundCatalog);
 
-  // Intercept any ttsVoices lines that already match authentic built-in SOUND.3TH SVTH speech clips
+  // Intercept any ttsVoices lines that already match authentic built-in SOUND.3TH SVTH speech clips,
+  // and strip lazy meta-narration lines (like "The credits begin to roll") that aren't real dialogue
+  const fakeCreditsNarrationRe =
+    /\bcredits?\s+(?:begin\s+to\s+roll|start\s+rolling|are\s+rolling|now\s+rolling|will\s+now\s+roll)\b|^(?:now\s+)?(?:cue|roll|here\s+(?:come|are))\s+(?:the\s+)?(?:end\s+)?credits?\b/i;
+
   for (const sp of rawScenes) {
     if (!Array.isArray(sp.ttsVoices) || sp.ttsVoices.length === 0) continue;
     const keptTts: NonNullable<typeof sp.ttsVoices> = [];
     const audioList = (sp.audioCues = sp.audioCues || []);
     for (const vp of sp.ttsVoices) {
-      const existingMatch = findMatchingExistingVoice(vp.text || '', soundCatalog);
+      const spoken = (vp.text || '').trim();
+      if (!spoken || fakeCreditsNarrationRe.test(spoken)) {
+        continue;
+      }
+      const existingMatch = findMatchingExistingVoice(spoken, soundCatalog);
       if (existingMatch) {
         const f = Math.round(clamp(vp.frame ?? 0, 0, Math.max(12, sp.durationFrames || 54)));
         if (!audioList.some((ac) => ac.frame === f && ac.soundName.toLowerCase() === existingMatch.name.toLowerCase())) {
@@ -3193,73 +3250,271 @@ export async function generateAiMovie(options: {
     sp.ttsVoices = keptTts;
   }
 
-  // Ensure every scene has music (preferring freshly web-surfed MIDIs first, then SOUND.3TH MIDIs) without repeating consecutively
-  const onlineMidiPool = onlineSoundItems.filter((s) => s.category === 'music');
-  const onlineSfxPool = onlineSoundItems.filter((s) => s.category === 'sfx');
-  const stockMidiPool = pickedSounds.filter((s) => s.category === 'music' && !s.onlineDataUrl);
-  const midiPool = [...onlineMidiPool, ...stockMidiPool];
-
-  let onlineMidiUsed = 0;
-  let onlineSfxUsed = 0;
-  let lastSceneMidiName = '';
+  // Upgrade any non-scrolling credit boxes to real scrolling credits, and guarantee real scrolling credits if requested
+  const creditsRequested = extractCreditsRequested(prompt);
+  let hasAnyScrollingCredits = false;
   for (let sIdx = 0; sIdx < rawScenes.length; sIdx++) {
     const sp = rawScenes[sIdx];
-    const audioList = (sp.audioCues = sp.audioCues || []);
-    const midiCues = audioList.filter((ac) => {
-      const low = (ac.soundName || '').trim().toLowerCase();
-      return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
-    });
-    for (const ac of audioList) {
-      const low = (ac.soundName || '').trim().toLowerCase();
-      const hit = effectiveSoundCatalog.find((s) => s.name.toLowerCase() === low);
-      if (hit?.onlineDataUrl) {
-        if (hit.category === 'music') onlineMidiUsed++;
-        else if (hit.category === 'sfx') onlineSfxUsed++;
-      }
-    }
-
-    if (midiCues.length === 0 && midiPool.length > 0) {
-      const chosenMidi = midiPool[sIdx % midiPool.length];
-      if (chosenMidi) {
-        audioList.push({ frame: 0, soundName: chosenMidi.name, loop: true });
-        lastSceneMidiName = chosenMidi.name.toLowerCase();
-        if (chosenMidi.onlineDataUrl) onlineMidiUsed++;
-      }
-    } else if (midiCues.length > 0) {
-      const firstMidi = midiCues[0].soundName.trim().toLowerCase();
-      if (firstMidi === lastSceneMidiName && midiPool.length > 1 && sIdx > 0) {
-        const alt =
-          midiPool.find((m) => m.name.toLowerCase() !== firstMidi) || midiPool[0];
-        if (alt) {
-          midiCues[0].soundName = alt.name;
-          lastSceneMidiName = alt.name.toLowerCase();
-          if (alt.onlineDataUrl) onlineMidiUsed++;
-        }
-      } else {
-        lastSceneMidiName = firstMidi;
+    const dur = Math.round(clamp(sp.durationFrames || 54, 12, 360));
+    for (const tb of sp.textBoxes || []) {
+      const isCreditLike =
+        tb.isScrolling ||
+        (tb.placement || '').toLowerCase() === 'credits' ||
+        (sIdx === rawScenes.length - 1 &&
+          /\b(?:directed\s+by|starring|end\s+credits|credits|cast:|music\s+by)\b/i.test(tb.text || ''));
+      if (isCreditLike) {
+        tb.isScrolling = true;
+        tb.placement = 'credits';
+        tb.startFrame = 0;
+        tb.endFrame = Math.max(tb.endFrame || dur, dur);
+        hasAnyScrollingCredits = true;
       }
     }
   }
 
-  // Spread freshly web-surfed MIDIs/SFX across scenes if Gemini left any surfed tracks unused
-  const userSentNameSet = new Set(userSoundItems.map((u) => u.name.toLowerCase()));
-  if (onlineMidiUsed === 0 && onlineMidiPool.length > 0 && rawScenes.length > 0) {
-    let onlineIdx = 0;
-    for (let sIdx = 0; sIdx < rawScenes.length && onlineIdx < onlineMidiPool.length; sIdx++) {
+  if (creditsRequested && !hasAnyScrollingCredits && rawScenes.length > 0) {
+    const castSeen = new Set<string>();
+    const castLines: string[] = [];
+    for (const sc of rawScenes) {
+      for (const act of sc.actors || []) {
+        const role = (act.customName || '').trim();
+        const base = (act.name || '').trim();
+        const label = role && role.toLowerCase() !== base.toLowerCase() ? `${role} (${base})` : base;
+        if (label && !castSeen.has(label.toLowerCase())) {
+          castSeen.add(label.toLowerCase());
+          castLines.push(label);
+        }
+      }
+    }
+    const cleanDir = (directorName || '').trim();
+    const musicLabels = userMusicItems.map((m) => m.name).filter(Boolean);
+    const creditsBody = [
+      (plan.title || '3D Movie Maker Film').trim().toUpperCase(),
+      '',
+      ...(cleanDir ? [`Directed by ${cleanDir}`, ''] : []),
+      ...(castLines.length > 0 ? ['STARRING CAST', ...castLines.slice(0, 14), ''] : []),
+      ...(musicLabels.length > 0 ? ['MUSIC', ...musicLabels.slice(0, 6), ''] : []),
+      'Made with 3D Movie Maker',
+      'THE END',
+    ].join('\n');
+
+    const lastScene = rawScenes[rawScenes.length - 1];
+    const lastIsBlackOutro =
+      /ge-?black/i.test(lastScene.sceneName || '') &&
+      (lastScene.actors || []).length === 0 &&
+      (lastScene.textBoxes || []).every((tb) => !tb.isScrolling);
+
+    if (lastIsBlackOutro) {
+      const dur = Math.max(48, Math.round(lastScene.durationFrames || 48));
+      lastScene.durationFrames = dur;
+      lastScene.cameraCuts = [{ frame: 0, viewIndex: 0 }];
+      lastScene.transition = 'fadeToBlack';
+      (lastScene.textBoxes = lastScene.textBoxes || []).push({
+        text: creditsBody,
+        fontName: 'Impact',
+        fontSize: 16,
+        bold: true,
+        italic: false,
+        startFrame: 0,
+        endFrame: dur,
+        placement: 'credits',
+        isScrolling: true,
+        colorHex: '#fef08a',
+        bgColorHex: 'transparent',
+      });
+    } else {
+      const blackBg = catalog.scenes.find((s) => /ge-?black/i.test(s.name))?.name || 'GE-Black';
+      rawScenes.push({
+        sceneName: blackBg,
+        durationFrames: 48,
+        transition: 'fadeToBlack',
+        cameraCuts: [{ frame: 0, viewIndex: 0 }],
+        actors: [],
+        props: [],
+        textBoxes: [
+          {
+            text: creditsBody,
+            fontName: 'Impact',
+            fontSize: 16,
+            bold: true,
+            italic: false,
+            startFrame: 0,
+            endFrame: 48,
+            placement: 'credits',
+            isScrolling: true,
+            colorHex: '#fef08a',
+            bgColorHex: 'transparent',
+          },
+        ],
+        audioCues: [],
+      });
+    }
+  }
+
+  const stripSuffix = (s: string) =>
+    s
+      .replace(/\s*\((?:clear wav|3dmm|user sent[^)]*|midi)\)\s*$/i, '')
+      .trim()
+      .toLowerCase();
+
+  const resolveSoundInList = (cueName: string, list: AiSoundItem[]): AiSoundItem | undefined => {
+    const clean = (cueName || '').trim().toLowerCase();
+    if (!clean) return undefined;
+    const stripped = stripSuffix(clean);
+    return (
+      list.find((s) => s.name.toLowerCase() === clean) ||
+      list.find((s) => stripSuffix(s.name) === stripped && stripped.length > 0) ||
+      list.find((s) => s.name.toLowerCase().includes(clean) || clean.includes(s.name.toLowerCase()))
+    );
+  };
+
+  // Strip ALL MIDIs unconditionally when the user asked for no MIDIs
+  if (noMidis) {
+    for (const sp of rawScenes) {
+      if (!Array.isArray(sp.audioCues)) continue;
+      sp.audioCues = sp.audioCues.filter((ac) => {
+        const clean = (ac.soundName || '').trim().toLowerCase();
+        if (!clean) return false;
+        if (/\.midi?$/i.test(clean) || /\bmidi\b/i.test(clean)) return false;
+        const userHit = resolveSoundInList(clean, userSoundItems);
+        if (userHit) return !userHit.isMidi;
+        const origCatalogHit = resolveSoundInList(clean, soundCatalog);
+        if (origCatalogHit && origCatalogHit.isMidi) return false;
+        const hit = resolveSoundInList(clean, effectiveSoundCatalog);
+        if (hit && hit.isMidi) return false;
+        return true;
+      });
+    }
+  }
+
+  const onlineMidiPool = noMidis ? [] : onlineSoundItems.filter((s) => s.category === 'music');
+  const onlineSfxPool = onlineSoundItems.filter((s) => s.category === 'sfx');
+  const stockMidiPool = noMidis
+    ? []
+    : pickedSounds.filter((s) => !s.userProvided && s.category === 'music' && !s.onlineDataUrl);
+  const midiPool = [...onlineMidiPool, ...stockMidiPool];
+
+  let onlineMidiUsed = 0;
+  let onlineSfxUsed = 0;
+
+  if (userMusicItems.length > 0 && rawScenes.length > 0) {
+    // User provided their own music: use ONLY user music across all scenes, never overwrite with stock/web MIDIs
+    const placedUserMusicCnos = new Set<number>();
+    for (let sIdx = 0; sIdx < rawScenes.length; sIdx++) {
       const sp = rawScenes[sIdx];
       const audioList = (sp.audioCues = sp.audioCues || []);
-      if (audioList.some((ac) => userSentNameSet.has((ac.soundName || '').trim().toLowerCase()))) {
-        continue;
+      const kept: typeof audioList = [];
+      let sceneUserMusicCount = 0;
+
+      for (const ac of audioList) {
+        const userMusicMatch = resolveSoundInList(ac.soundName, userMusicItems);
+        if (userMusicMatch) {
+          kept.push({
+            frame: ac.frame ?? 0,
+            soundName: userMusicMatch.name,
+            loop: ac.loop ?? true,
+          });
+          placedUserMusicCnos.add(userMusicMatch.cno);
+          sceneUserMusicCount++;
+          continue;
+        }
+        const matchedAny = resolveSoundInList(ac.soundName, effectiveSoundCatalog) ||
+          resolveSoundInList(ac.soundName, soundCatalog);
+        if (matchedAny && matchedAny.category === 'music' && !matchedAny.userProvided) {
+          // Drop non-user stock/online music when user provided custom music
+          continue;
+        }
+        if (matchedAny?.onlineDataUrl && matchedAny.category === 'sfx') {
+          onlineSfxUsed++;
+        }
+        kept.push(ac);
       }
-      const existingMidiIdx = audioList.findIndex((ac) => {
-        const low = (ac.soundName || '').trim().toLowerCase();
-        return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
+
+      if (sceneUserMusicCount === 0) {
+        const assigned = userMusicItems[sIdx % userMusicItems.length];
+        kept.unshift({ frame: 0, soundName: assigned.name, loop: true });
+        placedUserMusicCnos.add(assigned.cno);
+      }
+      sp.audioCues = kept;
+    }
+
+    // If the user sent more music tracks than scenes, distribute remaining user music tracks cleanly
+    let extraIdx = 0;
+    for (const um of userMusicItems) {
+      if (placedUserMusicCnos.has(um.cno)) continue;
+      const sp = rawScenes[extraIdx % rawScenes.length];
+      extraIdx++;
+      const dur = Math.max(12, sp.durationFrames || 54);
+      const midFrame = Math.min(dur - 2, Math.max(4, Math.floor(dur / 2)));
+      (sp.audioCues = sp.audioCues || []).push({ frame: midFrame, soundName: um.name, loop: true });
+      placedUserMusicCnos.add(um.cno);
+    }
+  } else if (!noMidis) {
+    // Ensure every scene has MIDI music (preferring freshly web-surfed MIDIs first, then SOUND.3TH MIDIs) without repeating consecutively
+    let lastSceneMidiName = '';
+    for (let sIdx = 0; sIdx < rawScenes.length; sIdx++) {
+      const sp = rawScenes[sIdx];
+      const audioList = (sp.audioCues = sp.audioCues || []);
+      const midiCues = audioList.filter((ac) => {
+        const hit = resolveSoundInList(ac.soundName, effectiveSoundCatalog);
+        return hit?.category === 'music';
       });
-      const onlineMidi = onlineMidiPool[onlineIdx++];
-      if (existingMidiIdx >= 0) {
-        audioList[existingMidiIdx].soundName = onlineMidi.name;
-      } else {
-        audioList.push({ frame: 0, soundName: onlineMidi.name, loop: true });
+      for (const ac of audioList) {
+        const hit = resolveSoundInList(ac.soundName, effectiveSoundCatalog);
+        if (hit?.onlineDataUrl) {
+          if (hit.category === 'music') onlineMidiUsed++;
+          else if (hit.category === 'sfx') onlineSfxUsed++;
+        }
+      }
+
+      if (midiCues.length === 0 && midiPool.length > 0) {
+        const chosenMidi = midiPool[sIdx % midiPool.length];
+        if (chosenMidi) {
+          audioList.push({ frame: 0, soundName: chosenMidi.name, loop: true });
+          lastSceneMidiName = chosenMidi.name.toLowerCase();
+          if (chosenMidi.onlineDataUrl) onlineMidiUsed++;
+        }
+      } else if (midiCues.length > 0) {
+        const firstMidi = midiCues[0].soundName.trim().toLowerCase();
+        if (firstMidi === lastSceneMidiName && midiPool.length > 1 && sIdx > 0) {
+          const alt =
+            midiPool.find((m) => m.name.toLowerCase() !== firstMidi) || midiPool[0];
+          if (alt) {
+            midiCues[0].soundName = alt.name;
+            lastSceneMidiName = alt.name.toLowerCase();
+            if (alt.onlineDataUrl) onlineMidiUsed++;
+          }
+        } else {
+          lastSceneMidiName = firstMidi;
+        }
+      }
+    }
+
+    // Spread freshly web-surfed MIDIs across scenes if Gemini left any surfed tracks unused
+    if (onlineMidiUsed === 0 && onlineMidiPool.length > 0 && rawScenes.length > 0) {
+      let onlineIdx = 0;
+      for (let sIdx = 0; sIdx < rawScenes.length && onlineIdx < onlineMidiPool.length; sIdx++) {
+        const sp = rawScenes[sIdx];
+        const audioList = (sp.audioCues = sp.audioCues || []);
+        const existingMidiIdx = audioList.findIndex((ac) => {
+          const hit = resolveSoundInList(ac.soundName, effectiveSoundCatalog);
+          return hit?.category === 'music';
+        });
+        const onlineMidi = onlineMidiPool[onlineIdx++];
+        if (existingMidiIdx >= 0) {
+          audioList[existingMidiIdx].soundName = onlineMidi.name;
+        } else {
+          audioList.push({ frame: 0, soundName: onlineMidi.name, loop: true });
+        }
+      }
+    }
+  } else {
+    for (const sp of rawScenes) {
+      for (const ac of sp.audioCues || []) {
+        const hit = resolveSoundInList(ac.soundName, effectiveSoundCatalog);
+        if (hit?.onlineDataUrl && hit.category === 'sfx') {
+          onlineSfxUsed++;
+        }
       }
     }
   }
@@ -3275,41 +3530,23 @@ export async function generateAiMovie(options: {
     }
   }
 
-  // Guarantee EVERY user-sent MIDI, sound, and voice is actually used inside the movie scenes
+  // Guarantee EVERY remaining user-sent SFX & voice is actually used inside the movie scenes
   if (userSoundItems.length > 0 && rawScenes.length > 0) {
-    const usedUserNames = new Set<string>();
+    const usedUserCnos = new Set<number>();
     for (const sp of rawScenes) {
       for (const ac of sp.audioCues || []) {
-        const low = (ac.soundName || '').trim().toLowerCase();
-        if (low) usedUserNames.add(low);
+        const hit = resolveSoundInList(ac.soundName, userSoundItems);
+        if (hit) usedUserCnos.add(hit.cno);
       }
     }
 
-    let userMusicSceneCursor = 0;
     let userSfxSceneCursor = 0;
     let userSpeechSceneCursor = 0;
 
     for (const uItem of userSoundItems) {
-      const targetLow = uItem.name.toLowerCase();
-      if (usedUserNames.has(targetLow)) continue;
+      if (uItem.category === 'music' || usedUserCnos.has(uItem.cno)) continue;
 
-      if (uItem.category === 'music') {
-        const sIdx = userMusicSceneCursor % rawScenes.length;
-        userMusicSceneCursor++;
-        const sp = rawScenes[sIdx];
-        const audioList = (sp.audioCues = sp.audioCues || []);
-        const replaceIdx = audioList.findIndex((ac) => {
-          const low = (ac.soundName || '').trim().toLowerCase();
-          if (userSentNameSet.has(low)) return false;
-          return effectiveSoundCatalog.some((s) => s.category === 'music' && s.name.toLowerCase() === low);
-        });
-        if (replaceIdx >= 0) {
-          audioList[replaceIdx] = { frame: 0, soundName: uItem.name, loop: true };
-        } else {
-          audioList.unshift({ frame: 0, soundName: uItem.name, loop: true });
-        }
-        usedUserNames.add(targetLow);
-      } else if (uItem.category === 'speech') {
+      if (uItem.category === 'speech') {
         const sIdx = userSpeechSceneCursor % rawScenes.length;
         userSpeechSceneCursor++;
         const sp = rawScenes[sIdx];
@@ -3317,7 +3554,7 @@ export async function generateAiMovie(options: {
         const dur = Math.max(12, sp.durationFrames || 54);
         const f = Math.min(dur - 2, 4 + Math.floor(userSpeechSceneCursor / rawScenes.length) * 12);
         audioList.push({ frame: f, soundName: uItem.name, loop: false });
-        usedUserNames.add(targetLow);
+        usedUserCnos.add(uItem.cno);
       } else {
         const sIdx = userSfxSceneCursor % rawScenes.length;
         userSfxSceneCursor++;
@@ -3329,7 +3566,7 @@ export async function generateAiMovie(options: {
           Math.max(2, Math.round(dur * 0.32) + Math.floor(userSfxSceneCursor / rawScenes.length) * 8)
         );
         audioList.push({ frame: beatFrame, soundName: uItem.name, loop: false });
-        usedUserNames.add(targetLow);
+        usedUserCnos.add(uItem.cno);
       }
     }
   }
@@ -3356,12 +3593,10 @@ export async function generateAiMovie(options: {
       const cleanName = (ac.soundName || '').trim().toLowerCase();
       if (!cleanName || matchedSoundsByName.has(cleanName)) continue;
       const match =
-        pickedSounds.find((s) => s.name.toLowerCase() === cleanName) ||
-        effectiveSoundCatalog.find((s) => s.name.toLowerCase() === cleanName) ||
-        effectiveSoundCatalog.find(
-          (s) => s.name.toLowerCase().includes(cleanName) || cleanName.includes(s.name.toLowerCase())
-        );
-      if (match) {
+        resolveSoundInList(cleanName, userSoundItems) ||
+        resolveSoundInList(cleanName, pickedSounds) ||
+        resolveSoundInList(cleanName, effectiveSoundCatalog);
+      if (match && !(noMidis && match.isMidi)) {
         matchedSoundsByName.set(cleanName, match);
         neededSoundItems.set(match.cno, match);
       }
@@ -4019,7 +4254,13 @@ export async function generateAiMovie(options: {
       const match = matchedSoundsByName.get(cleanName);
       if (!match) continue;
       const f = Math.round(clamp(ac.frame ?? 0, 0, totalFrames));
-      const key = `${f}:${match.category === 'music' ? 'midi' : match.cno}`;
+      const key = `${f}:${
+        match.category === 'music'
+          ? match.userProvided
+            ? `usermusic:${match.cno}`
+            : 'midi'
+          : match.cno
+      }`;
       if (usedAudioKeys.has(key)) continue;
       usedAudioKeys.add(key);
 
@@ -4042,7 +4283,7 @@ export async function generateAiMovie(options: {
             match.userProvided
         ),
         category: match.category,
-        loop: ac.loop ?? match.isMidi,
+        loop: ac.loop ?? (match.isMidi || match.category === 'music'),
         ...(waitSpeech ? { waitForFinish: true } : {}),
         ...(match.msndCno >= 0 && !match.sampleFile && !match.onlineDataUrl && !match.userProvided
           ? { msndCno: match.msndCno }

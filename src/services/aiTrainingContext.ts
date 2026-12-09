@@ -2,9 +2,9 @@ export const AUTHENTIC_TDT_ACTIONS_LIST =
   'At Rest, Flip Letters, Spin Letters, Cartwheel Letters, Side to Side, Rock, Back and Forth, Grow and Shrink, Flip, Spin, Cartwheel, The Wave, Hide and Appear, Walk Forward*, Hop, Stretch';
 
 export const MODEL_FALLBACK_CHAIN: { model: string; thinkingLevel?: 'MINIMAL' | 'LOW' }[] = [
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: 'MINIMAL' },
   { model: 'gemini-4-hydrogen', thinkingLevel: 'LOW' },
   { model: 'gemini-4-hydrogen' },
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: 'MINIMAL' },
 ];
 
 export interface CatalogSummaryPayload {
@@ -117,6 +117,31 @@ export function extractRequestedActorCount(prompt: string): number | null {
   }
   return null;
 }
+
+export function extractNoMidiPreference(prompt: string): boolean {
+  if (!prompt) return false;
+  return (
+    /\b(?:no|without|zero|skip|omit|exclude|disable|ban|avoid)\s+(?:any\s+|all\s+|background\s+|custom\s+|stock\s+)?midis?\b/i.test(
+      prompt
+    ) ||
+    /\b(?:put|use|add|play|include|insert|have|want|need|keep)\s+no\s+(?:any\s+|background\s+|custom\s+|stock\s+)?midis?\b/i.test(
+      prompt
+    ) ||
+    /\b(?:do\s+not|don'?t|never|stop)\s+(?:put|use|add|play|include|insert)(?:ting)?\s+(?:any\s+|all\s+|background\s+|custom\s+|stock\s+)?midis?\b/i.test(
+      prompt
+    ) ||
+    /\bmidis?\s*(?:[:=]|are|is)?\s*(?:off|false|none|disabled?|removed?|no)\b/i.test(prompt)
+  );
+}
+
+export function extractCreditsRequested(prompt: string): boolean {
+  if (!prompt) return false;
+  if (/\b(?:no|without|skip|omit|exclude)\s+(?:any\s+|end\s+|scrolling\s+)?credits?\b/i.test(prompt)) {
+    return false;
+  }
+  return /\b(?:credits?|end\s+credits?|rolling\s+credits?|credit\s+roll)\b/i.test(prompt);
+}
+
 
 export const STATIC_3MM_CHOREOGRAPHY_EXEMPLARS = `
 DISTILLED 46-FILM .3MM CORPUS EXEMPLARS (670 SCENES):
@@ -259,8 +284,21 @@ export function buildSystemInstruction(options: {
   requestedActorCount: number | null;
   corpusExemplars?: string;
   directorName?: string;
+  noMidis?: boolean;
+  userMusicNames?: string[];
 }): string {
-  const { requestedSceneCount, requestedActorCount, corpusExemplars, directorName } = options;
+  const {
+    prompt,
+    requestedSceneCount,
+    requestedActorCount,
+    corpusExemplars,
+    directorName,
+    noMidis: explicitNoMidis,
+    userMusicNames,
+  } = options;
+  const noMidis = explicitNoMidis ?? extractNoMidiPreference(prompt);
+  const creditsRequested = extractCreditsRequested(prompt);
+
   const sceneConstraintNote =
     requestedSceneCount !== null
       ? `\n\nMANDATORY SCENE COUNT: The user explicitly asked for at least ${requestedSceneCount} scenes. Your JSON output MUST contain at least ${requestedSceneCount} distinct scenes in "scenes". Never merge scenes below ${requestedSceneCount}.`
@@ -276,12 +314,34 @@ export function buildSystemInstruction(options: {
     ? `\n\nDIRECTOR IDENTITY: The director of this movie is "${cleanDirector}". Keep this director identity in mind, and credit "Directed by ${cleanDirector}" in an opening Intro or closing Outro/credits title.`
     : '';
 
+  const obedienceRule =
+    `\n\nMANDATORY PROMPT OBEDIENCE & REAL EXECUTION RULE:\n` +
+    `- Follow EVERY instruction in the user's storyIdea literally and visibly on screen using the actual JSON structures (scenes, cameraCuts, actors with multi-step keyframes & 3-6+ actionSegments, props with keyframes & actions, 3D tdtTexts, 2D textBoxes, audioCues).\n` +
+    `- NEVER replace an actual requested element (like scrolling credits, an animation, a chase, an explosion, or a prop) with a narrator voice saying "the credits begin to roll" or describing what happens off-screen!\n` +
+    `- Only omit MIDIs or specific features when THIS prompt explicitly asks to omit them; otherwise keep full music/animation/effects rich and lively.`;
+
+  const noMidiRule = noMidis
+    ? `\n\nMANDATORY NO-MIDI RULE (FOR THIS MOVIE ONLY): The user explicitly commanded NO MIDIs. NEVER put ANY MIDI music track (isMidi: true, .mid/.midi, or stock/web-surfed MIDI) into scenes[].audioCues! Leave scenes without MIDI music (only use non-MIDI SFX, SAPI4 ttsVoices, and user-provided non-MIDI audio if any).`
+    : '';
+
+  const creditsRule = creditsRequested
+    ? `\n\nMANDATORY END CREDITS RULE (STRICTLY ENFORCED): The user explicitly requested CREDITS! You MUST include real 2D scrolling end credits in the closing Outro scene using scenes[].textBoxes with { isScrolling: true, placement: "credits", startFrame: 0, endFrame: scene.durationFrames, colorHex: "#fef08a", bgColorHex: "transparent" } and multi-line credits text (e.g. Title, Directed by..., Starring Cast & custom character names, Scenes, Music/Audio, The End). NEVER lazily put a voice saying "The credits begin to roll" without actual scrolling textBoxes!`
+    : '';
+
+  const validUserMusic = (userMusicNames || []).map((n) => n.trim()).filter(Boolean);
+  const userMusicRule =
+    validUserMusic.length > 0
+      ? `\n\nMANDATORY USER MUSIC RULE (STRICTLY ENFORCED): The user supplied their own custom music track(s): [${validUserMusic
+          .map((n) => `"${n}"`)
+          .join(', ')}]. You MUST use ONLY the user's music track(s) in scenes[].audioCues (placed at frame 0 with loop: true) across the scenes. Do NOT substitute stock 3DMM MIDIs or web-surfed MIDIs in place of the user's music!`
+      : '';
+
   const exemplarBlock =
     corpusExemplars && corpusExemplars.trim().length > 0
       ? corpusExemplars
       : STATIC_3MM_CHOREOGRAPHY_EXEMPLARS;
 
-  return `${CORE_3DMM_TRAINING_GUIDE}\n${exemplarBlock}${sceneConstraintNote}${actorConstraintNote}${directorNote}`;
+  return `${CORE_3DMM_TRAINING_GUIDE}\n${exemplarBlock}${obedienceRule}${sceneConstraintNote}${actorConstraintNote}${directorNote}${noMidiRule}${creditsRule}${userMusicRule}`;
 }
 
 /**
@@ -463,10 +523,14 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
             },
             textBoxes: {
               type: 'ARRAY',
+              description: '2D on-screen captions, title cards, AND scrolling end credits! When credits are requested or for an Outro, ALWAYS add a textBox here with isScrolling:true, placement:"credits", startFrame:0, endFrame:durationFrames and multi-line credits separated by \\n (NEVER fake credits using a voice line!).',
               items: {
                 type: 'OBJECT',
                 properties: {
-                  text: { type: 'STRING' },
+                  text: {
+                    type: 'STRING',
+                    description: 'Visible 2D text content. For scrolling end credits use multi-line credits separated by \\n (Title, Directed By, Starring/Cast with role names, Music, The End).',
+                  },
                   fontName: {
                     type: 'STRING',
                     description: 'Pick a fitting font from catalogSummary.fonts2d (Impact, Futura, Courier New, Times New Roman, Georgia, Verdana, Trebuchet MS, Tahoma, Arial, Brush Script MT, Century Gothic, Comic Sans MS). Vary fonts by genre!',
@@ -476,10 +540,13 @@ export function buildGeminiMoviePlanSchema(requestedSceneCount: number | null) {
                   italic: { type: 'BOOLEAN' },
                   startFrame: { type: 'INTEGER' },
                   endFrame: { type: 'INTEGER' },
-                  placement: { type: 'STRING' },
+                  placement: {
+                    type: 'STRING',
+                    description: '"bottom" | "top" | "center" | "credits" (ALWAYS use "credits" for scrolling end credits).',
+                  },
                   isScrolling: {
                     type: 'BOOLEAN',
-                    description: 'false for stationary captions/titles, true for scrolling credits.',
+                    description: 'false for stationary captions/titles, true for real scrolling end credits.',
                   },
                   colorHex: {
                     type: 'STRING',

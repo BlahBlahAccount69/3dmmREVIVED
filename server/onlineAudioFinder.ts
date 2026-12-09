@@ -949,8 +949,9 @@ export async function surfWebForMovieAudio(options: {
   client: GoogleGenAI;
   modelChain: ReadonlyArray<{ model: string; thinkingLevel?: 'MINIMAL' | 'LOW' }>;
   timeoutMs?: number;
+  skipMidis?: boolean;
 }): Promise<DiscoveredOnlineAudioItem[]> {
-  const { prompt, client, modelChain, timeoutMs = 24000 } = options;
+  const { prompt, client, modelChain, timeoutMs = 24000, skipMidis = false } = options;
   const cleanPrompt = String(prompt || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 500);
   const startedAt = Date.now();
   const collected = new Map<string, DiscoveredOnlineAudioItem>();
@@ -961,29 +962,38 @@ export async function surfWebForMovieAudio(options: {
       ? `\nURLs used in recent movies (AVOID picking these again so this movie has fresh audio!):\n${recentSelectedUrls.slice(0, 15).join('\n')}`
       : '';
 
-  const surfingPrompt =
-    `You are the Audio Researcher for a 3D Movie Maker film.\n` +
-    `Movie concept: "${cleanPrompt || 'Creative multi-scene 3D Movie Maker adventure'}"\n\n` +
-    `YOUR TASK:\n` +
-    `Actively surf the live web using Google Search AND your web-surfing tools (search_midi_sites, search_sfx_sites, browse_webpage, download_and_verify_audio) to gather fresh, varied audio tailored specifically to THIS story's scenes and actions:\n` +
-    `1) Gather 3 to 5 distinct instrumental MIDI music tracks (category: "music") from MIDI sites like BitMidi (bitmidi.com), VGMusic (vgmusic.com), MidiWorld (midiworld.com), Internet Archive, Wikimedia Commons, or any web search result.\n` +
-    `2) Gather 4 to 6 distinct NON-VOICE sound effects (category: "sfx") matching concrete actions/props/settings in this story (lasers, explosions, sirens, doors, thunder, footsteps, animals, magic chimes, engines, bells, crashes, etc.).\n\n` +
-    `CRITICAL RULES:\n` +
-    `- STRICTLY EXCLUDE ALL VOICES, SPEECH, SINGING, VOCALS, LYRICS, KARAOKE, SPOKEN WORDS, OR PRONUNCIATIONS (spoken dialogue is generated separately by SAPI4 TTS).\n` +
-    `- Do NOT reuse generic tracks from previous movies—tailor queries and pick varied, fitting music & SFX across multiple sites (including bitmidi.com / vgmusic.com / midiworld.com / Google Search pages)!` +
-    recentUrlsNote +
-    `\n- Call download_and_verify_audio on every candidate you want to include. Only tracks confirmed ok:true by download_and_verify_audio will exist for the movie!\n` +
-    `- Work fast in parallel batches of tool calls. Stop once you have verified 3-5 MIDIs and 4-6 SFX.`;
+  const surfingPrompt = skipMidis
+    ? `You are the Audio Researcher for a 3D Movie Maker film.\n` +
+      `Movie concept: "${cleanPrompt || 'Creative multi-scene 3D Movie Maker adventure'}"\n\n` +
+      `YOUR TASK:\n` +
+      `Actively surf the live web using Google Search AND your web-surfing tools (search_sfx_sites, browse_webpage, download_and_verify_audio) to gather fresh, varied NON-VOICE sound effects tailored to THIS story's scenes and actions:\n` +
+      `- DO NOT search for, download, or include ANY MIDI music tracks (category: "music" is DISABLED for this movie).\n` +
+      `- Gather ONLY 4 to 6 distinct NON-VOICE sound effects (category: "sfx") matching concrete actions/props/settings in this story (lasers, explosions, sirens, doors, thunder, footsteps, animals, magic chimes, engines, bells, crashes, etc.).\n\n` +
+      `CRITICAL RULES:\n` +
+      `- STRICTLY EXCLUDE ALL VOICES, SPEECH, SINGING, VOCALS, LYRICS, KARAOKE, SPOKEN WORDS, OR PRONUNCIATIONS (spoken dialogue is generated separately by SAPI4 TTS).\n` +
+      `- Do NOT reuse generic tracks from previous movies—tailor queries across Wikimedia Commons, Internet Archive, and Google Search!` +
+      recentUrlsNote +
+      `\n- Call download_and_verify_audio on every candidate you want to include. Only tracks confirmed ok:true by download_and_verify_audio will exist for the movie!\n` +
+      `- Work fast in parallel batches of tool calls. Stop once you have verified 4-6 SFX.`
+    : `You are the Audio Researcher for a 3D Movie Maker film.\n` +
+      `Movie concept: "${cleanPrompt || 'Creative multi-scene 3D Movie Maker adventure'}"\n\n` +
+      `YOUR TASK:\n` +
+      `Actively surf the live web using Google Search AND your web-surfing tools (search_midi_sites, search_sfx_sites, browse_webpage, download_and_verify_audio) to gather fresh, varied audio tailored specifically to THIS story's scenes and actions:\n` +
+      `1) Gather 3 to 5 distinct instrumental MIDI music tracks (category: "music") from MIDI sites like BitMidi (bitmidi.com), VGMusic (vgmusic.com), MidiWorld (midiworld.com), Internet Archive, Wikimedia Commons, or any web search result.\n` +
+      `2) Gather 4 to 6 distinct NON-VOICE sound effects (category: "sfx") matching concrete actions/props/settings in this story (lasers, explosions, sirens, doors, thunder, footsteps, animals, magic chimes, engines, bells, crashes, etc.).\n\n` +
+      `CRITICAL RULES:\n` +
+      `- STRICTLY EXCLUDE ALL VOICES, SPEECH, SINGING, VOCALS, LYRICS, KARAOKE, SPOKEN WORDS, OR PRONUNCIATIONS (spoken dialogue is generated separately by SAPI4 TTS).\n` +
+      `- Do NOT reuse generic tracks from previous movies—tailor queries and pick varied, fitting music & SFX across multiple sites (including bitmidi.com / vgmusic.com / midiworld.com / Google Search pages)!` +
+      recentUrlsNote +
+      `\n- Call download_and_verify_audio on every candidate you want to include. Only tracks confirmed ok:true by download_and_verify_audio will exist for the movie!\n` +
+      `- Work fast in parallel batches of tool calls. Stop once you have verified 3-5 MIDIs and 4-6 SFX.`;
 
   const tools: ToolListUnion = [
     { googleSearch: {} },
     {
-      functionDeclarations: [
-        searchMidiSitesDecl,
-        searchSfxSitesDecl,
-        browseWebpageDecl,
-        downloadAndVerifyAudioDecl,
-      ],
+      functionDeclarations: skipMidis
+        ? [searchSfxSitesDecl, browseWebpageDecl, downloadAndVerifyAudioDecl]
+        : [searchMidiSitesDecl, searchSfxSitesDecl, browseWebpageDecl, downloadAndVerifyAudioDecl],
     },
   ];
   const toolConfig: ToolConfig = { includeServerSideToolInvocations: true };
@@ -996,6 +1006,9 @@ export async function surfWebForMovieAudio(options: {
 
   const executeToolCall = async (name: string, args: Record<string, unknown>) => {
     if (name === 'search_midi_sites') {
+      if (skipMidis) {
+        return { results: [], note: 'MIDI search disabled for this movie.' };
+      }
       const q = String(args.query || '').trim().slice(0, 64);
       const site = String(args.site || 'all').toLowerCase();
       if (!q || isVoiceOrSpeechCandidate(q)) {
@@ -1051,6 +1064,9 @@ export async function surfWebForMovieAudio(options: {
       const cat = String(args.category || '').toLowerCase() === 'music' ? 'music' : 'sfx';
       const sourceName = args.sourceName ? String(args.sourceName).trim().slice(0, 32) : undefined;
       if (!url) return { ok: false, reason: 'URL required' };
+      if (skipMidis && (cat === 'music' || /\.midi?(?:\?|$)/i.test(url))) {
+        return { ok: false, reason: 'MIDIs are disabled for this movie.' };
+      }
       if (collected.has(url)) {
         const existing = collected.get(url)!;
         return {
@@ -1133,7 +1149,9 @@ export async function surfWebForMovieAudio(options: {
           const title = ch?.web?.title || '';
           if (!uri || isVoiceOrSpeechCandidate(uri, title)) continue;
           if (/\.midi?(?:\?|$)|bitmidi\.com\/[a-z0-9-]+-mid|midiworld\.com\/download\/\d+/i.test(uri)) {
-            discoveredFallbackUrls.push({ url: uri, title: cleanTrackTitle(title, 'Online MIDI'), kind: 'music' });
+            if (!skipMidis) {
+              discoveredFallbackUrls.push({ url: uri, title: cleanTrackTitle(title, 'Online MIDI'), kind: 'music' });
+            }
           } else if (/\.(wav|mp3|ogg|oga)(?:\?|$)/i.test(uri)) {
             discoveredFallbackUrls.push({ url: uri, title: cleanTrackTitle(title, 'Online SFX'), kind: 'sfx' });
           }
@@ -1144,11 +1162,13 @@ export async function surfWebForMovieAudio(options: {
           const u = uRaw.replace(/[.,;:!?]+$/, '');
           if (isVoiceOrSpeechCandidate(u)) continue;
           if (/\.midi?(?:\?|$)|bitmidi\.com\/[a-z0-9-]+-mid|midiworld\.com\/download\/\d+/i.test(u)) {
-            discoveredFallbackUrls.push({
-              url: u,
-              title: cleanTrackTitle(u.split('/').pop() || '', 'Online MIDI'),
-              kind: 'music',
-            });
+            if (!skipMidis) {
+              discoveredFallbackUrls.push({
+                url: u,
+                title: cleanTrackTitle(u.split('/').pop() || '', 'Online MIDI'),
+                kind: 'music',
+              });
+            }
           } else if (/\.(wav|mp3|ogg|oga)(?:\?|$)/i.test(u)) {
             discoveredFallbackUrls.push({
               url: u,
@@ -1189,7 +1209,7 @@ export async function surfWebForMovieAudio(options: {
 
         const midiCount = Array.from(collected.values()).filter((x) => x.isMidi).length;
         const sfxCount = Array.from(collected.values()).filter((x) => !x.isMidi).length;
-        if (midiCount >= 5 && sfxCount >= 6) {
+        if (skipMidis ? sfxCount >= 5 : midiCount >= 5 && sfxCount >= 6) {
           break;
         }
       }
@@ -1197,9 +1217,9 @@ export async function surfWebForMovieAudio(options: {
       // If Gemini surfaced direct URLs via Google Search text/grounding without calling download_and_verify_audio before budget ended, verify up to a few of those exact discovered URLs
       const curMidi = Array.from(collected.values()).filter((x) => x.isMidi).length;
       const curSfx = Array.from(collected.values()).filter((x) => !x.isMidi).length;
-      if ((curMidi < 2 || curSfx < 2) && discoveredFallbackUrls.length > 0) {
+      if (((skipMidis ? false : curMidi < 2) || curSfx < 2) && discoveredFallbackUrls.length > 0) {
         const toVerify = discoveredFallbackUrls
-          .filter((d) => !collected.has(d.url))
+          .filter((d) => !collected.has(d.url) && (!skipMidis || d.kind !== 'music'))
           .slice(0, 6);
         await Promise.all(
           toVerify.map((d) =>
@@ -1213,7 +1233,8 @@ export async function surfWebForMovieAudio(options: {
       }
 
       if (collected.size > 0) {
-        return Array.from(collected.values());
+        const out = Array.from(collected.values());
+        return skipMidis ? out.filter((x) => !x.isMidi && x.category !== 'music') : out;
       }
       // If model completed cleanly with 0 collected (unlikely), stop trying other models unless API errored
       break;
@@ -1222,5 +1243,6 @@ export async function surfWebForMovieAudio(options: {
     }
   }
 
-  return Array.from(collected.values());
+  const out = Array.from(collected.values());
+  return skipMidis ? out.filter((x) => !x.isMidi && x.category !== 'music') : out;
 }

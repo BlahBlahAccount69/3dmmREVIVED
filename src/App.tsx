@@ -105,7 +105,6 @@ export default function App() {
   const [showAiModal, setShowAiModal] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiAttachedAudio, setAiAttachedAudio] = useState<UserAiAudioInput[]>([]);
-  const [aiUploadCategory, setAiUploadCategory] = useState<'sfx' | 'speech' | 'music'>('sfx');
   const [isUploadingAiAudio, setIsUploadingAiAudio] = useState(false);
   const [aiAudioError, setAiAudioError] = useState<string | null>(null);
   const [aiSavedAudioList, setAiSavedAudioList] = useState<StoredCustomSound[]>([]);
@@ -1963,7 +1962,10 @@ export default function App() {
     return Array.from(byKey.values());
   }, [movie, aiSavedAudioList]);
 
-  const handleAiAudioFilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAiAudioFilesUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    uploadCategory: 'sfx' | 'speech' | 'music'
+  ) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
     setIsUploadingAiAudio(true);
@@ -1973,7 +1975,8 @@ export default function App() {
     try {
       for (const file of files) {
         try {
-          const imported = await importAudioOrMidiFile(file, aiUploadCategory, 45.0);
+          const maxSecs = uploadCategory === 'music' ? 120.0 : 45.0;
+          const imported = await importAudioOrMidiFile(file, uploadCategory, maxSecs);
           const id = 'aiaud_' + Math.random().toString(36).substring(2, 9);
           const entry: UserAiAudioInput = {
             id,
@@ -2051,11 +2054,35 @@ export default function App() {
     setIsGeneratingAi(true);
     setStatusMessage('Asking Gemini AI director to write a plot & stage your 3DMM movie...');
     try {
+      // If user asks to use "my music" / "my songs" and hasn't explicitly attached music yet, auto-include their saved/movie custom music tracks
+      const asksForOwnMusic =
+        /\b(?:my|our|custom|uploaded|imported|saved)\s+(?:own\s+)?(?:music|songs?|tracks?|bgm|soundtracks?|midis?|audio)\b/i.test(
+          aiPrompt || ''
+        );
+      const asksNoMidis =
+        /\b(?:no|without|zero|skip|put\s+no|don'?t\s+(?:put|use|add))\s+(?:any\s+)?midis?\b/i.test(
+          aiPrompt || ''
+        );
+      let effectiveAttachedAudio = aiAttachedAudio;
+      if (
+        asksForOwnMusic &&
+        !aiAttachedAudio.some((a) => a.category === 'music' || a.isMidi || a.midiData)
+      ) {
+        const autoMusic = aiQuickPickAudio.filter(
+          (item) =>
+            (item.category === 'music' || item.isMidi || item.midiData) &&
+            (!asksNoMidis || !(item.isMidi || item.midiData))
+        );
+        if (autoMusic.length > 0) {
+          effectiveAttachedAudio = [...aiAttachedAudio, ...autoMusic];
+        }
+      }
+
       const generated = await generateAiMovie({
         prompt: aiPrompt,
         catalog,
         soundCatalog,
-        userAudioAssets: aiAttachedAudio,
+        userAudioAssets: effectiveAttachedAudio,
       });
       setStatusMessage(`Preloading all scenes & cast for "${generated.title}"...`);
       await preloadMovieAssets(generated, (done, total) => {
@@ -2628,33 +2655,32 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[10px] text-purple-300">Type for uploads:</span>
-                {(['sfx', 'speech', 'music'] as const).map((cat) => (
-                  <button
+                {(
+                  [
+                    { cat: 'music' as const, label: '🎵 + Upload Music / MIDI' },
+                    { cat: 'sfx' as const, label: '🔊 + Upload Sound (SFX)' },
+                    { cat: 'speech' as const, label: '💬 + Upload Voice' },
+                  ] as const
+                ).map(({ cat, label }) => (
+                  <label
                     key={cat}
-                    type="button"
-                    disabled={isGeneratingAi || isUploadingAiAudio}
-                    onClick={() => setAiUploadCategory(cat)}
-                    className={`px-2 py-0.5 text-[10px] font-bold ${
-                      aiUploadCategory === cat
-                        ? 'bg-[#6b36c4] border border-amber-300 text-white'
-                        : 'studio-btn text-purple-200'
+                    className={`studio-btn cursor-pointer px-2 py-1 text-[10px] font-bold flex items-center gap-1 ${
+                      cat === 'music'
+                        ? 'text-amber-200 border-amber-500/70'
+                        : 'text-purple-100'
                     }`}
                   >
-                    {cat === 'speech' ? '💬 Voice' : cat === 'sfx' ? '🔊 Sound (SFX)' : '🎵 Music'}
-                  </button>
+                    <Upload size={11} />
+                    <span>{isUploadingAiAudio ? 'Checking...' : label}</span>
+                    <input
+                      type="file"
+                      multiple
+                      disabled={isGeneratingAi || isUploadingAiAudio}
+                      onChange={(e) => void handleAiAudioFilesUpload(e, cat)}
+                      className="hidden"
+                    />
+                  </label>
                 ))}
-                <label className="studio-btn cursor-pointer px-2.5 py-1 text-[10px] font-bold text-amber-200 flex items-center gap-1 ml-auto">
-                  <Upload size={11} />
-                  <span>{isUploadingAiAudio ? 'Checking Audio...' : '+ Upload Audio / MIDI'}</span>
-                  <input
-                    type="file"
-                    multiple
-                    disabled={isGeneratingAi || isUploadingAiAudio}
-                    onChange={(e) => void handleAiAudioFilesUpload(e)}
-                    className="hidden"
-                  />
-                </label>
               </div>
 
               {aiAudioError && (
