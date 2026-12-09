@@ -31,22 +31,13 @@ import {
 } from './threeDmmEngine';
 import { CatalogSoundItem, sound3DMM, synthesizeSapi4Tts } from './soundLibrary';
 import {
-  buildGeminiMoviePlanSchema,
-  buildSystemInstruction,
   CatalogSummaryPayload,
   extractCreditsRequested,
   extractNoMidiPreference,
-  extractRequestedActorCount,
-  extractRequestedSceneCount,
-  MODEL_FALLBACK_CHAIN,
   type MoviePlotDigest,
-  PLOT_GENERATOR_SYSTEM_INSTRUCTION,
-  PLOT_RESPONSE_SCHEMA,
   type PlotSpatialPoint,
 } from './aiTrainingContext';
-import { selectFullTrainedCorpusContext, type TrainingCorpus } from './trainedCorpusFormatter';
 import { getArchive } from './chunkyParser';
-import { assetUrl } from '../utils/assetUrl';
 
 interface AiKeyframePlan {
   frame: number;
@@ -1601,237 +1592,6 @@ export function refineTrained3dmmChoreography(
   }
 }
 
-let cachedStaticCorpus: TrainingCorpus | null | undefined;
-
-async function loadStaticTrainingCorpus(): Promise<TrainingCorpus | null> {
-  if (cachedStaticCorpus !== undefined) return cachedStaticCorpus;
-  try {
-    const res = await fetch(assetUrl('3dmm/training_data.json'));
-    if (!res.ok) {
-      cachedStaticCorpus = null;
-      return null;
-    }
-    const parsed = (await res.json()) as TrainingCorpus;
-    cachedStaticCorpus = parsed && Array.isArray(parsed.movies) ? parsed : null;
-    return cachedStaticCorpus;
-  } catch {
-    cachedStaticCorpus = null;
-    return null;
-  }
-}
-
-async function callGeminiRestGenerate(params: {
-  apiKey: string;
-  model: string;
-  thinkingLevel?: 'MINIMAL' | 'LOW';
-  systemInstruction: string;
-  userMessage: string;
-  schema: Record<string, unknown>;
-}): Promise<AiMoviePlan> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    params.model
-  )}:generateContent`;
-  const generationConfig: Record<string, unknown> = {
-    responseMimeType: 'application/json',
-    responseSchema: params.schema,
-    maxOutputTokens: 65536,
-  };
-  if (params.thinkingLevel) {
-    generationConfig.thinkingConfig = { thinkingLevel: params.thinkingLevel };
-  }
-
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': params.apiKey,
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: params.systemInstruction }] },
-      contents: [{ role: 'user', parts: [{ text: params.userMessage }] }],
-      generationConfig,
-    }),
-  });
-
-  const payload = (await resp.json().catch(() => ({}))) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    error?: { message?: string; status?: string };
-  };
-
-  if (!resp.ok) {
-    throw new Error(
-      payload?.error?.message || `Gemini API HTTP ${resp.status}${payload?.error?.status ? ` (${payload.error.status})` : ''}`
-    );
-  }
-
-  const text = (payload.candidates?.[0]?.content?.parts || [])
-    .map((p) => p.text || '')
-    .join('')
-    .trim();
-  if (!text) {
-    throw new Error(`Gemini (${params.model}) returned an empty response.`);
-  }
-  const parsed = JSON.parse(text) as AiMoviePlan;
-  if (!parsed || !Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
-    throw new Error(`Gemini (${params.model}) returned a plan with no scenes.`);
-  }
-  return parsed;
-}
-
-async function requestDirectGeminiFallback(
-  prompt: string,
-  catalogSummary: CatalogSummaryPayload,
-  directorName?: string
-): Promise<AiMoviePlan> {
-  const apiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    throw new Error(
-      'AI Movie Generator endpoint returned HTTP 405 on static hosting (no Node/Express server) and no GEMINI_API_KEY was provided at build time. Add GEMINI_API_KEY to your repository Actions Secrets (or build environment) and redeploy.'
-    );
-  }
-
-  const trimmedPrompt = (prompt || '').trim();
-  const requestedSceneCount = extractRequestedSceneCount(trimmedPrompt);
-  const requestedActorCount = extractRequestedActorCount(trimmedPrompt);
-  const noMidis = extractNoMidiPreference(trimmedPrompt);
-  const targetSceneCount = requestedSceneCount ?? 8;
-  const corpus = await loadStaticTrainingCorpus();
-  const { corpusPromptText: corpusExemplars, matchedMovieNames } = selectFullTrainedCorpusContext(
-    corpus,
-    trimmedPrompt,
-    targetSceneCount
-  );
-  const schema = buildGeminiMoviePlanSchema(requestedSceneCount) as unknown as Record<string, unknown>;
-
-  const rawCatalogSounds = catalogSummary.sounds || [];
-  const userProvidedSounds = rawCatalogSounds.filter(
-    (s) => s.userProvided && (!noMidis || !s.isMidi)
-  );
-  const userMusicNames = userProvidedSounds
-    .filter((s) => s.category === 'music')
-    .map((s) => s.name);
-
-  const effectiveCatalogSummary: CatalogSummaryPayload = {
-    ...catalogSummary,
-    sounds: rawCatalogSounds.filter((s) => {
-      if (noMidis && s.isMidi) return false;
-      if (userMusicNames.length > 0 && !s.userProvided && s.category === 'music') return false;
-      return true;
-    }),
-  };
-
-  const systemInstruction = buildSystemInstruction({
-    prompt: trimmedPrompt,
-    requestedSceneCount,
-    requestedActorCount,
-    corpusExemplars,
-    directorName,
-    noMidis,
-    userMusicNames,
-  });
-
-  const userSentHint =
-    userProvidedSounds.length > 0
-      ? ` USER-PROVIDED AUDIO ATTACHED BY THE USER (REQUIRED — USE EVERY SINGLE ONE!): [${userProvidedSounds
-          .map((s) => `"${s.name}" (${s.isMidi ? 'MIDI' : s.category})`)
-          .join(', ')}]. You MUST place EVERY one of these exact soundName entries into scenes[].audioCues${
-          userMusicNames.length > 0
-            ? ' (use ONLY the user music tracks for scene music at frame 0 with loop:true and NEVER use stock MIDIs)'
-            : ''
-        }!`
-      : '';
-
-  const noMidiHint = noMidis
-    ? ' CRITICAL AUDIO RULE: The user requested NO MIDIs. NEVER add any MIDI track (isMidi: true) to scenes[].audioCues!'
-    : '';
-
-  const creditsHint = extractCreditsRequested(trimmedPrompt)
-    ? ' CRITICAL CREDITS RULE: The user requested END CREDITS. Put REAL multi-line scrolling 2D credits in scenes[].textBoxes (isScrolling:true, placement:"credits", startFrame:0, endFrame:durationFrames) — NEVER emit a voice saying "The credits begin to roll"!'
-    : '';
-
-  const userMessage = JSON.stringify({
-    storyIdea:
-      trimmedPrompt.length > 0
-        ? trimmedPrompt
-        : 'Create a hilarious, imaginative multi-scene (7-10+ scenes with intro & outro/credits) 3D Movie Maker adventure with varied scene lengths, scene transitions (cut/dissolve/fadeToBlack/fadeToWhite), clear setup, progression across different sets, custom character/prop names, multi-actor cast in varied costumes, animated & stretched/colored props, dynamic camera cuts, 3D word, 2D dialogue/credits, and real MIDIs, SFX, and existing voices from catalogSummary.sounds alongside selective new ttsVoices.',
-    ...(requestedSceneCount !== null
-      ? { requestedSceneCount }
-      : { targetSceneRange: '7-12', minimumScenes: 7, supportsIntroAndOutro: true }),
-    ...(requestedActorCount !== null ? { requestedActorCount } : {}),
-    trainedCorpusCount: corpus?.movies.length ?? 0,
-    topMatchedTrainedMovies: matchedMovieNames,
-    trainingDirective:
-      'You have been trained on all 46 .3MM movies (animation grammar, camera cuts, multi-beat actor action chains, keyframe blocking, animated props, 3D titles, scrolling credits, and audio cues). Follow EVERY instruction in storyIdea visibly on screen and animate every scene richly.' +
-      noMidiHint +
-      creditsHint +
-      userSentHint,
-    catalogSummary: effectiveCatalogSummary,
-  });
-
-  let lastErr: unknown;
-  for (const entry of MODEL_FALLBACK_CHAIN) {
-    try {
-      const parsed = await callGeminiRestGenerate({
-        apiKey,
-        model: entry.model,
-        thinkingLevel: entry.thinkingLevel,
-        systemInstruction,
-        userMessage,
-        schema,
-      });
-
-      const minimumDesiredScenes = requestedSceneCount ?? 7;
-      let safetyRounds = 0;
-      while (parsed.scenes.length < minimumDesiredScenes && safetyRounds < 3) {
-        safetyRounds++;
-        const missing = minimumDesiredScenes - parsed.scenes.length;
-        try {
-          const extSchema = buildGeminiMoviePlanSchema(missing) as unknown as Record<string, unknown>;
-          const extPrompt = JSON.stringify({
-            storyIdea:
-              trimmedPrompt ||
-              'Continue this 3DMM movie adventure seamlessly with rich multi-scene progression, real MIDIs/SFX/sample voices from catalogSummary.sounds, and a climactic finale & outro/credits.',
-            existingTitle: parsed.title,
-            existingPlot: parsed.plot,
-            existingSceneNames: parsed.scenes.map((s) => s.sceneName),
-            instruction: `Continue this exact story seamlessly and generate AT LEAST ${missing} additional distinct scenes so total scenes reaches ${minimumDesiredScenes} or more (>6 scenes). Do NOT repeat existing scenes.`,
-            catalogSummary: effectiveCatalogSummary,
-          });
-          const extParsed = await callGeminiRestGenerate({
-            apiKey,
-            model: entry.model,
-            thinkingLevel: entry.thinkingLevel,
-            systemInstruction: buildSystemInstruction({
-              prompt: trimmedPrompt,
-              requestedSceneCount: missing,
-              requestedActorCount,
-              corpusExemplars,
-              directorName,
-              noMidis,
-              userMusicNames,
-            }),
-            userMessage: extPrompt,
-            schema: extSchema,
-          });
-          if (Array.isArray(extParsed.scenes) && extParsed.scenes.length > 0) {
-            parsed.scenes = [...parsed.scenes, ...extParsed.scenes];
-          } else {
-            break;
-          }
-        } catch {
-          break;
-        }
-      }
-
-      return parsed;
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error('Gemini static fallback failed to generate a movie.');
-}
-
 interface OnlineAudioApiItem {
   id: string;
   name: string;
@@ -1849,62 +1609,37 @@ async function requestAiMoviePlan(
   directorName?: string
 ): Promise<{ moviePlan: AiMoviePlan; onlineAudioAssets: OnlineAudioApiItem[] }> {
   const trimmedDirector = directorName?.trim();
-  let serverStatus = 0;
-  let serverErrorMessage = '';
+  const res = await fetch('/api/ai/generate-movie', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt,
+      catalogSummary,
+      ...(trimmedDirector ? { directorName: trimmedDirector } : {}),
+    }),
+  });
 
-  try {
-    const res = await fetch('/api/ai/generate-movie', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt,
-        catalogSummary,
-        ...(trimmedDirector ? { directorName: trimmedDirector } : {}),
-      }),
-    });
-    serverStatus = res.status;
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = /application\/json/i.test(contentType);
+  const payload = isJson
+    ? ((await res.json().catch(() => ({}))) as {
+        moviePlan?: AiMoviePlan;
+        onlineAudioAssets?: OnlineAudioApiItem[];
+        error?: string;
+      })
+    : {};
 
-    const contentType = res.headers.get('content-type') || '';
-    const isJson = /application\/json/i.test(contentType);
-    const payload = isJson
-      ? ((await res.json().catch(() => ({}))) as {
-          moviePlan?: AiMoviePlan;
-          onlineAudioAssets?: OnlineAudioApiItem[];
-          error?: string;
-        })
-      : {};
-
-    if (res.ok && payload.moviePlan) {
-      return {
-        moviePlan: payload.moviePlan,
-        onlineAudioAssets: Array.isArray(payload.onlineAudioAssets) ? payload.onlineAudioAssets : [],
-      };
-    }
-
-    const isStaticEndpointMissing =
-      res.status === 404 ||
-      res.status === 405 ||
-      res.status === 501 ||
-      !isJson;
-    if (!isStaticEndpointMissing && payload.error) {
-      serverErrorMessage = payload.error;
-    } else if (!isStaticEndpointMissing && res.ok === false) {
-      serverErrorMessage = `AI Movie Generator server request failed (${res.status}).`;
-    }
-  } catch (err) {
-    // Network/offline error reaching /api route: fall through only if status wasn't a server 5xx/400/403
-    if (serverStatus && serverStatus !== 404 && serverStatus !== 405) {
-      throw err;
-    }
+  if (res.ok && payload.moviePlan) {
+    return {
+      moviePlan: payload.moviePlan,
+      onlineAudioAssets: Array.isArray(payload.onlineAudioAssets) ? payload.onlineAudioAssets : [],
+    };
   }
 
-  if (serverErrorMessage) {
-    throw new Error(serverErrorMessage);
-  }
-
-  // Fallback for static-only hosting (e.g., GitHub Pages returning HTTP 405 / 404 with no Express server)
-  const fallbackPlan = await requestDirectGeminiFallback(prompt, catalogSummary, trimmedDirector);
-  return { moviePlan: fallbackPlan, onlineAudioAssets: [] };
+  throw new Error(
+    payload.error ||
+      `AI Movie Generator server request failed (${res.status}${isJson ? '' : ', unexpected response'}).`
+  );
 }
 
 function normalize2dTextPreserveLines(raw: string): string {
@@ -2989,95 +2724,24 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
   }
   const movieDigest = buildMoviePlotDigest(movie);
 
-  let serverStatus = 0;
-  let serverErrorMessage = '';
-  try {
-    const res = await fetch('/api/ai/add-plot', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ movieDigest }),
-    });
-    serverStatus = res.status;
-    const contentType = res.headers.get('content-type') || '';
-    const isJson = /application\/json/i.test(contentType);
-    const payload = isJson
-      ? ((await res.json().catch(() => ({}))) as { plot?: string; error?: string })
-      : {};
-    if (res.ok && payload.plot && payload.plot.trim()) {
-      return payload.plot.trim();
-    }
-    const isStaticEndpointMissing =
-      res.status === 404 || res.status === 405 || res.status === 501 || !isJson;
-    if (!isStaticEndpointMissing && payload.error) {
-      serverErrorMessage = payload.error;
-    } else if (!isStaticEndpointMissing && res.ok === false) {
-      serverErrorMessage = `AI Plot server request failed (${res.status}).`;
-    }
-  } catch (err) {
-    if (serverStatus && serverStatus !== 404 && serverStatus !== 405) {
-      throw err;
-    }
-  }
-
-  if (serverErrorMessage) {
-    throw new Error(serverErrorMessage);
-  }
-
-  // Static fallback if deployed without Express server
-  const apiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    throw new Error('AI Plot endpoint unavailable and no GEMINI_API_KEY is configured.');
-  }
-  const userMessage = JSON.stringify({
-    instruction:
-      'Write a clear, cohesive plot summary for this exact 3D Movie Maker movie so the viewer watching it understands what happens from start to finish.',
-    movie: movieDigest,
+  const res = await fetch('/api/ai/add-plot', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ movieDigest }),
   });
-  let lastErr: unknown;
-  for (const entry of MODEL_FALLBACK_CHAIN) {
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        entry.model
-      )}:generateContent`;
-      const generationConfig: Record<string, unknown> = {
-        responseMimeType: 'application/json',
-        responseSchema: PLOT_RESPONSE_SCHEMA,
-        maxOutputTokens: 2048,
-      };
-      if (entry.thinkingLevel) {
-        generationConfig.thinkingConfig = { thinkingLevel: entry.thinkingLevel };
-      }
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: PLOT_GENERATOR_SYSTEM_INSTRUCTION }] },
-          contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-          generationConfig,
-        }),
-      });
-      const payload = (await resp.json().catch(() => ({}))) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        error?: { message?: string };
-      };
-      if (!resp.ok) {
-        throw new Error(payload?.error?.message || `Gemini API HTTP ${resp.status}`);
-      }
-      const text = (payload.candidates?.[0]?.content?.parts || [])
-        .map((p) => p.text || '')
-        .join('')
-        .trim();
-      const parsed = JSON.parse(text) as { plot?: string };
-      const cleanPlot = (parsed?.plot || '').trim();
-      if (cleanPlot) return cleanPlot;
-    } catch (err) {
-      lastErr = err;
-    }
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = /application\/json/i.test(contentType);
+  const payload = isJson
+    ? ((await res.json().catch(() => ({}))) as { plot?: string; error?: string })
+    : {};
+  if (res.ok && payload.plot && payload.plot.trim()) {
+    return payload.plot.trim();
   }
-  throw lastErr instanceof Error ? lastErr : new Error('Failed to generate plot.');
+
+  throw new Error(
+    payload.error ||
+      `AI Plot server request failed (${res.status}${isJson ? '' : ', unexpected response'}).`
+  );
 }
 
 const VOICE_LIKE_CUE_NAME_RE =
