@@ -29,7 +29,7 @@ import {
 } from './Viewport3D';
 import { sound3DMM } from '../services/soundLibrary';
 import { assetUrl } from '../utils/assetUrl';
-import { RotateCcw, Trash2 } from 'lucide-react';
+import { ClipboardPaste, Copy, RotateCcw, Scissors, Trash2 } from 'lucide-react';
 
 interface ActorPropPanelProps {
   currentFrame: number;
@@ -108,6 +108,11 @@ interface ActorPropPanelProps {
   onToggleRecordingMovement: () => void;
   onClearKeyframes: (id: string, type: 'actor' | 'prop' | 'tdt') => void;
   onDeleteEntity: (id: string, type: 'actor' | 'prop' | 'tdt' | 'tbox') => void;
+  onCutEntity?: () => void;
+  onCopyEntity?: () => void;
+  onPasteEntity?: () => void;
+  canPasteEntity?: boolean;
+  clipboardLabel?: string | null;
 }
 
 const PROP_ACTIONS: PropAction[] = [
@@ -195,6 +200,11 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
   onToggleRecordingMovement,
   onClearKeyframes,
   onDeleteEntity,
+  onCutEntity,
+  onCopyEntity,
+  onPasteEntity,
+  canPasteEntity = false,
+  clipboardLabel = null,
 }) => {
   const [catalogTab, setCatalogTab] = useState<'actors' | 'props' | 'words'>('actors');
   const [wordSubTab, setWordSubTab] = useState<'3d' | '2d'>('3d');
@@ -1173,6 +1183,44 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
             )}
           </div>
         )}
+      </div>
+
+      {/* Clipboard Toolbar (Cut at current frame / Copy / Paste for Actors, Props, 3D Words, 2D Words) */}
+      <div className="studio-panel p-1.5 flex items-center gap-1 text-[11px] shrink-0">
+        <button
+          type="button"
+          disabled={!(selectedActor || selectedProp || selectedTdt || selectedTextBox)}
+          onClick={() => onCutEntity?.()}
+          title="Cut selected object from current frame onward (Ctrl+X) — disappears at this frame"
+          className="studio-btn flex-1 py-1 px-1.5 font-bold text-rose-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1"
+        >
+          <Scissors size={12} />
+          <span>Cut</span>
+        </button>
+        <button
+          type="button"
+          disabled={!(selectedActor || selectedProp || selectedTdt || selectedTextBox)}
+          onClick={() => onCopyEntity?.()}
+          title="Copy selected object from current frame onward (Ctrl+C)"
+          className="studio-btn flex-1 py-1 px-1.5 font-bold text-cyan-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1"
+        >
+          <Copy size={12} />
+          <span>Copy</span>
+        </button>
+        <button
+          type="button"
+          disabled={!canPasteEntity}
+          onClick={() => onPasteEntity?.()}
+          title={
+            clipboardLabel
+              ? `Paste ${clipboardLabel} at Frame ${currentFrame} (Ctrl+V)`
+              : `Paste at Frame ${currentFrame} (Ctrl+V)`
+          }
+          className="studio-btn flex-1 py-1 px-1.5 font-bold text-emerald-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1 min-w-0"
+        >
+          <ClipboardPaste size={12} className="shrink-0" />
+          <span className="truncate">{clipboardLabel ? `Paste (${clipboardLabel})` : 'Paste'}</span>
+        </button>
       </div>
 
       {/* Selected Actor / Prop / 3D Word / 2D Words Inspector */}

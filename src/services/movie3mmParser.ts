@@ -175,7 +175,7 @@ export async function loadOfficial3mmMovie(
           : rawTransition === 2
             ? 'fadeToWhite'
             : 'dissolve';
-    const totalFrames = Math.max(1, Math.min(1800, nfrmLast - nfrmFirst + 1));
+    const totalFrames = Math.max(0, Math.min(1800, nfrmLast - nfrmFirst));
 
     const matchedBg = findMatchingBackground(scenMeta.name || '', catalog.scenes);
     let icam = 0;
@@ -247,16 +247,22 @@ export async function loadOfficial3mmMovie(
 
           if (cnoList.length === 1) {
             const msndCno = cnoList[0];
-            const isStopper = msndCno === 20479 || msndCno === 12707;
+            const isStopper = msndCno === 20479 || msndCno === 12707 || msndCno === 16385;
             const styCategory: 'sfx' | 'speech' | 'music' =
-              sty === 4 || msndCno === 20479 ? 'music' : sty === 2 ? 'sfx' : 'speech';
+              sty === 4 || msndCno === 20479
+                ? 'music'
+                : sty === 2 || msndCno === 12707
+                  ? 'sfx'
+                  : 'speech';
             audios.push({
               id: `snd_${sIdx}_${i}_0`,
               frame: relFrame,
               filename: isStopper
                 ? msndCno === 20479
-                  ? 'Stop Music'
-                  : 'Stop Sound'
+                  ? 'Sound Stopper (Music)'
+                  : msndCno === 16385
+                    ? 'Sound Stopper (Voice)'
+                    : 'Sound Stopper (SFX)'
                 : `${sty === 4 ? 'Music' : 'Sound'} #${msndCno}`,
               audioData: '',
               isMidi: sty === 4 || msndCno === 20479,
@@ -616,9 +622,9 @@ export async function loadOfficial3mmMovie(
             const e = gg.getEntry(i);
             const aet = gg.dv.getInt32(e.fixedOffset + 0, true);
             const nfrm = gg.dv.getInt32(e.fixedOffset + 4, true);
-            // RTEL: dnFrm(4), irpt(4), dwrOffset(4)
-            const irpt = gg.dv.getInt32(e.fixedOffset + 12, true);
-            const dwrOffset = readFixed16(gg.dv, e.fixedOffset + 16);
+            // RTEL (12 bytes at +8): irpt(4 @ +8), dwrOffset(Fixed16 @ +12), dnFrm(4 @ +16)
+            const irpt = gg.dv.getInt32(e.fixedOffset + 8, true);
+            const dwrOffset = readFixed16(gg.dv, e.fixedOffset + 12);
             const f = Math.max(0, Math.min(totalFrames, nfrm - nfrmFirst));
 
             // Extract aetSnd (aet === 6) into audio cues
@@ -628,25 +634,34 @@ export async function loadOfficial3mmMovie(
               const fNoSound = gg.dv.getInt32(e.varOffset + 20, true) !== 0;
               const ctg = readTagReversed(gg.data, e.varOffset + 36);
               const msndCno = gg.dv.getUint32(e.varOffset + 40, true);
-              if (!fNoSound && ctg === 'MSND') {
-                const isStopper = msndCno === 20479 || msndCno === 12707;
-                const styCategory: 'sfx' | 'speech' | 'music' =
-                  sty === 4 || msndCno === 20479 ? 'music' : sty === 2 ? 'sfx' : 'speech';
-                localAudios.push({
-                  id: `asnd_${sIdx}_${aIdx}_${i}`,
-                  frame: f,
-                  filename: isStopper
-                    ? msndCno === 20479
-                      ? 'Stop Music'
-                      : 'Stop Sound'
-                    : `${inActorCat?.name || inPropCat?.name || 'Actor'} Sound #${msndCno}`,
-                  audioData: '',
-                  isMidi: sty === 4 || msndCno === 20479,
-                  category: styCategory,
-                  loop: (fLoop || sty === 4) && !isStopper,
-                  msndCno,
-                  isStopper,
-                });
+              if (ctg === 'MSND') {
+                const isStopper =
+                  fNoSound || msndCno === 20479 || msndCno === 12707 || msndCno === 16385;
+                if (!fNoSound || isStopper) {
+                  const styCategory: 'sfx' | 'speech' | 'music' =
+                    sty === 4 || msndCno === 20479
+                      ? 'music'
+                      : sty === 2 || msndCno === 12707
+                        ? 'sfx'
+                        : 'speech';
+                  localAudios.push({
+                    id: `asnd_${sIdx}_${aIdx}_${i}`,
+                    frame: f,
+                    filename: isStopper
+                      ? styCategory === 'music'
+                        ? 'Sound Stopper (Music)'
+                        : styCategory === 'speech'
+                          ? 'Sound Stopper (Voice)'
+                          : 'Sound Stopper (SFX)'
+                      : `${inActorCat?.name || inPropCat?.name || 'Actor'} Sound #${msndCno}`,
+                    audioData: '',
+                    isMidi: styCategory === 'music',
+                    category: styCategory,
+                    loop: (fLoop || sty === 4) && !isStopper,
+                    msndCno,
+                    isStopper,
+                  });
+                }
               }
             }
 
@@ -696,11 +711,34 @@ export async function loadOfficial3mmMovie(
           tmplObj?.actions.find((a) => a.anid === anid)?.name ||
           (anid === 0 ? 'At Rest' : `Action ${anid}`);
 
+        const aetPriority = (aet: number): number => {
+          switch (aet) {
+            case 11: return 0; // aetRem
+            case 0: return 1;  // aetAdd
+            case 2: return 2;  // aetCost
+            case 4: return 3;  // aetPull
+            case 5: return 4;  // aetSize
+            case 7: return 5;  // aetMove
+            case 9: return 6;  // aetTweak
+            case 3: return 7;  // aetRotF
+            case 12: return 8; // aetRotH
+            case 1: return 9;  // aetActn
+            case 8: return 10; // aetFreeze
+            case 10: return 11;// aetStep
+            default: return 12;
+          }
+        };
+
         for (let f = 0; f <= totalFrames; f++) {
           let explicitRotThisFrame = false;
+          let hadAet1ThisFrame = false;
+          let freezeChangedThisFrame = false;
           const evs = eventsByFrame.get(f);
           if (evs) {
-            for (const ev of evs) {
+            const orderedEvs = evs.length > 1
+              ? [...evs].sort((a, b) => aetPriority(a.aet) - aetPriority(b.aet))
+              : evs;
+            for (const ev of orderedEvs) {
               switch (ev.aet) {
                 case 0: {
                   // aetAdd: subroute world origin + initial ya orientation
@@ -726,22 +764,11 @@ export async function loadOfficial3mmMovie(
                   if (ev.varLength >= 4) {
                     activeAnid = gg.dv.getInt32(ev.varOffset, true);
                     celIdx = ev.varLength >= 8 ? Math.max(0, gg.dv.getInt32(ev.varOffset + 4, true)) : 0;
-                    // Only jump irpt on explicit non-zero path anchor (0 means RTEL no-op during continuation)
                     if (ev.irpt > 0 || ev.dwrOffset > 0) {
                       curIrpt = Math.max(0, ev.irpt);
                       curDwrOff = Math.max(0, ev.dwrOffset);
                     }
-                    const foundName = getActionName(activeAnid);
-                    actionKeyframes[f] = {
-                      anid: activeAnid,
-                      actionName: foundName,
-                      celOffset: celIdx,
-                      freeze: isFrozen,
-                    };
-                    if (Object.keys(actionKeyframes).length === 1 || f === 0) {
-                      firstAnid = activeAnid;
-                      firstActionName = foundName;
-                    }
+                    hadAet1ThisFrame = true;
                   }
                   break;
                 }
@@ -829,6 +856,10 @@ export async function loadOfficial3mmMovie(
                     subX += readFixed16(gg.dv, ev.varOffset + 0);
                     subY += readFixed16(gg.dv, ev.varOffset + 4);
                     subZ += readFixed16(gg.dv, ev.varOffset + 8);
+                    if (ev.irpt > 0 || ev.dwrOffset > 0) {
+                      curIrpt = Math.max(0, ev.irpt);
+                      curDwrOff = Math.max(0, ev.dwrOffset);
+                    }
                   }
                   break;
                 }
@@ -838,12 +869,11 @@ export async function loadOfficial3mmMovie(
                     const nextFrozen = gg.dv.getInt32(ev.varOffset, true) !== 0;
                     if (nextFrozen !== isFrozen) {
                       isFrozen = nextFrozen;
-                      actionKeyframes[f] = {
-                        anid: activeAnid,
-                        actionName: getActionName(activeAnid),
-                        celOffset: celIdx,
-                        freeze: isFrozen,
-                      };
+                      freezeChangedThisFrame = true;
+                    }
+                    if (ev.irpt > 0 || ev.dwrOffset > 0) {
+                      curIrpt = Math.max(0, ev.irpt);
+                      curDwrOff = Math.max(0, ev.dwrOffset);
                     }
                   }
                   break;
@@ -864,7 +894,7 @@ export async function loadOfficial3mmMovie(
                   if (ev.varLength >= 4) {
                     const rawStep = readFixed16(gg.dv, ev.varOffset);
                     forcedStep = rawStep < 0 ? null : rawStep;
-                    if (rawStep === 0 && (ev.irpt > 0 || ev.dwrOffset > 0)) {
+                    if (ev.irpt > 0 || ev.dwrOffset > 0) {
                       curIrpt = Math.max(0, ev.irpt);
                       curDwrOff = Math.max(0, ev.dwrOffset);
                     }
@@ -877,6 +907,20 @@ export async function loadOfficial3mmMovie(
                   break;
                 }
               }
+            }
+          }
+
+          if (hadAet1ThisFrame || freezeChangedThisFrame) {
+            const foundName = getActionName(activeAnid);
+            actionKeyframes[f] = {
+              anid: activeAnid,
+              actionName: foundName,
+              celOffset: celIdx,
+              freeze: isFrozen,
+            };
+            if (Object.keys(actionKeyframes).length === 1 || f === 0) {
+              firstAnid = activeAnid;
+              firstActionName = foundName;
             }
           }
 
@@ -912,19 +956,23 @@ export async function loadOfficial3mmMovie(
           }
           keyframes[f] = kfEntry;
 
-          // Advance path and action cel for next frame
-          if (onStage && !isFrozen) {
+          // Advance path and action cel for next frame:
+          // aetFreeze freezes cel advancement only; path movement continues based on step/celDwr*sizeScale
+          if (onStage) {
             const act = loadedActions.get(activeAnid) || tmplObj?.actionCache.get(0);
-            const celDwr =
-              act && act.cels.length > 0
+            const celDwr = tdtSpec
+              ? (activeAnid === 13 ? 1.0 : 5.0)
+              : act && act.cels.length > 0
                 ? act.cels[
                     isCyclic3dmmAction(act.name)
                       ? ((celIdx % act.cels.length) + act.cels.length) % act.cels.length
                       : Math.min(act.cels.length - 1, Math.max(0, celIdx))
                   ].dwr
                 : 0;
-            const step = forcedStep !== null ? forcedStep : celDwr;
-            celIdx++;
+            const step = forcedStep !== null ? forcedStep : celDwr * sizeScale;
+            if (!isFrozen) {
+              celIdx++;
+            }
 
             if (pathNodes.length > 1 && step > 0 && curIrpt + 1 < pathNodes.length) {
               useStaticRot = false;
@@ -1234,7 +1282,7 @@ export async function loadOfficial3mmMovie(
               sceneName: 'MY-Street',
               icam: 0,
               cameraAngle: { yaw: 0, pitch: 0 },
-              coordMode: 'stage',
+              coordMode: 'world',
               actors: [],
               props: [],
               audios: [],
@@ -1242,4 +1290,170 @@ export async function loadOfficial3mmMovie(
             },
           ],
   };
+}
+
+export interface Extracted3mmAudioItem {
+  id: string;
+  name: string;
+  category: 'sfx' | 'speech' | 'music';
+  audioData: string;
+  midiData?: string;
+  isMidi: boolean;
+  sourceLabel: string;
+}
+
+/**
+ * Extracts every MIDI, voice, and sound effect inside a .3MM archive (both embedded MSND chunks
+ * and referenced stock SNDS.3CN cues) for use in the active project's audio library.
+ */
+export async function extractAudioLibraryFrom3mmBuffer(
+  source: ArrayBuffer | Uint8Array,
+  sourceFilename = 'movie.3mm'
+): Promise<Extracted3mmAudioItem[]> {
+  const chunky = ChunkyFile.fromBuffer(source);
+  const soundCatalog = await sound3DMM.loadSoundCatalog().catch(() => []);
+  const catalogByMsnd = new Map<number, (typeof soundCatalog)[number]>();
+  for (const item of soundCatalog) {
+    if (item.msndCno >= 0 && !catalogByMsnd.has(item.msndCno)) {
+      catalogByMsnd.set(item.msndCno, item);
+    }
+  }
+
+  const msndHints = new Map<number, 'sfx' | 'speech' | 'music' | undefined>();
+  const recordMsnd = (cno: number, hint?: 'sfx' | 'speech' | 'music') => {
+    if (!Number.isFinite(cno) || cno < 0 || cno === 20479 || cno === 12707 || cno === 16385) return;
+    if (!msndHints.has(cno) || (!msndHints.get(cno) && hint)) {
+      msndHints.set(cno, hint);
+    }
+  };
+
+  // 1. All MSND chunks packed directly inside this .3mm file
+  for (const meta of chunky.getChunksByType('MSND')) {
+    recordMsnd(meta.cno, undefined);
+  }
+
+  // 2. Any MSND references inside SCEN -> BDS / GGFR / ACTR -> GGAE (including stock SNDS.3CN sounds)
+  const mvieMeta = chunky.getChunksByType('MVIE')[0];
+  const scenMetas = mvieMeta
+    ? chunky
+        .findKids(mvieMeta, 'SCEN')
+        .sort((a, b) => a.kid.chid - b.kid.chid)
+        .map((k) => k.meta)
+    : chunky.getChunksByType('SCEN');
+
+  for (const scenMeta of scenMetas) {
+    const bdsKid = chunky.findKid(scenMeta, 'BDS ');
+    if (bdsKid) {
+      try {
+        const bdsBytes = await chunky.readChunk('BDS ', bdsKid.cno);
+        if (bdsBytes.length >= 28) {
+          const bdsDv = new DataView(bdsBytes.buffer, bdsBytes.byteOffset, bdsBytes.byteLength);
+          const ctg = readTagReversed(bdsBytes, 20);
+          const msndCno = bdsDv.getUint32(24, true);
+          if (ctg === 'MSND') recordMsnd(msndCno, 'music');
+        }
+      } catch {
+        // skip unreadable BDS
+      }
+    }
+
+    const ggfrMeta = chunky.findKid(scenMeta, 'GGFR');
+    if (ggfrMeta) {
+      try {
+        const ggfrBytes = await chunky.readChunk('GGFR', ggfrMeta.cno);
+        const gg = parseGG(ggfrBytes);
+        for (let i = 0; i < gg.count; i++) {
+          const entry = gg.getEntry(i);
+          const sevt = gg.dv.getInt32(entry.fixedOffset + 4, true);
+          if (sevt === 1 && entry.varLength >= 36) {
+            const sty = gg.dv.getInt32(entry.varOffset + 4, true);
+            const ctagc = Math.max(1, gg.dv.getInt32(entry.varOffset + 12, true));
+            const catHint: 'sfx' | 'speech' | 'music' =
+              sty === 4 ? 'music' : sty === 2 ? 'sfx' : 'speech';
+            for (let t = 0; t < ctagc; t++) {
+              const base = entry.varOffset + 16 + t * 20;
+              if (base + 20 > entry.varOffset + entry.varLength) break;
+              if (readTagReversed(gg.data, base + 12) === 'MSND') {
+                recordMsnd(gg.dv.getUint32(base + 16, true), catHint);
+              }
+            }
+          }
+        }
+      } catch {
+        // skip unreadable GGFR
+      }
+    }
+
+    for (const { meta: actrMeta } of chunky.findKids(scenMeta, 'ACTR')) {
+      const ggaeKid = chunky.findKid(actrMeta, 'GGAE');
+      if (!ggaeKid) continue;
+      try {
+        const ggaeBytes = await chunky.readChunk('GGAE', ggaeKid.cno);
+        const gg = parseGG(ggaeBytes);
+        for (let i = 0; i < gg.count; i++) {
+          const e = gg.getEntry(i);
+          const aet = gg.dv.getInt32(e.fixedOffset + 0, true);
+          if (aet === 6 && e.varLength >= 44) {
+            const sty = gg.dv.getInt32(e.varOffset + 16, true);
+            const fNoSound = gg.dv.getInt32(e.varOffset + 20, true) !== 0;
+            const ctg = readTagReversed(gg.data, e.varOffset + 36);
+            const msndCno = gg.dv.getUint32(e.varOffset + 40, true);
+            if (!fNoSound && ctg === 'MSND') {
+              const catHint: 'sfx' | 'speech' | 'music' =
+                sty === 4 ? 'music' : sty === 2 ? 'sfx' : 'speech';
+              recordMsnd(msndCno, catHint);
+            }
+          }
+        }
+      } catch {
+        // skip unreadable GGAE
+      }
+    }
+  }
+
+  const cleanSourceName = sourceFilename.replace(/^.*[\\/]/, '') || 'movie.3mm';
+  const sourceLabel = `From ${cleanSourceName}`;
+  const out: Extracted3mmAudioItem[] = [];
+  const seen = new Set<string>();
+
+  const hydrated = await Promise.all(
+    Array.from(msndHints.entries()).map(async ([msndCno, hint]) => {
+      const extracted = await sound3DMM.extractMsndCueData(msndCno, chunky);
+      return { msndCno, hint, extracted };
+    })
+  );
+
+  for (const { msndCno, hint, extracted } of hydrated) {
+    if (!extracted) continue;
+    const payload = extracted.midiData || extracted.audioData;
+    if (!payload) continue;
+
+    const catMatch = catalogByMsnd.get(msndCno);
+    const isMidi = Boolean(extracted.isMidi || extracted.midiData);
+    const category: 'sfx' | 'speech' | 'music' = isMidi
+      ? 'music'
+      : hint || catMatch?.category || extracted.category;
+    const fallbackName =
+      category === 'music'
+        ? `MIDI #${msndCno}`
+        : category === 'sfx'
+          ? `SFX #${msndCno}`
+          : `Voice #${msndCno}`;
+    const name = (extracted.name || catMatch?.name || fallbackName).trim() || fallbackName;
+    const sig = `${category}::${name.toLowerCase()}::${payload.length}:${payload.slice(0, 48)}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+
+    out.push({
+      id: `3mm_${msndCno}_${Math.random().toString(36).substring(2, 7)}`,
+      name,
+      category,
+      audioData: extracted.audioData || '',
+      ...(extracted.midiData ? { midiData: extracted.midiData } : {}),
+      isMidi,
+      sourceLabel,
+    });
+  }
+
+  return out;
 }

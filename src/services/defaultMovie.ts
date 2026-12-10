@@ -6,7 +6,7 @@ export const createEmptyScene = (bkgdCno = 0, sceneName = 'MY-Street', icam = 0)
   sceneName,
   icam,
   cameraAngle: { yaw: 0, pitch: 0 },
-  coordMode: 'stage',
+  coordMode: 'world',
   actors: [],
   props: [],
   audios: [],
@@ -22,7 +22,7 @@ export const createDefaultMovie = (): Movie => ({
       sceneName: 'MY-Street',
       icam: 0,
       cameraAngle: { yaw: 0, pitch: 0 },
-      coordMode: 'stage',
+      coordMode: 'world',
       actors: [
         {
           id: 'actor_bongo_1',
@@ -31,7 +31,7 @@ export const createDefaultMovie = (): Movie => ({
           anid: 0,
           actionName: 'At Rest',
           keyframes: {
-            0: { x: 0, y: 0, z: 0, rotY: 0 },
+            0: { x: 329.2788, y: 0, z: 34.4440, rotY: 1.438908 },
           },
         },
       ],
@@ -42,7 +42,7 @@ export const createDefaultMovie = (): Movie => ({
           name: 'Rocket',
           action: 'at rest',
           keyframes: {
-            0: { x: -6, y: 0, z: -4, rotY: 0 },
+            0: { x: 324.455, y: 0, z: 39.866, rotY: 1.438908 },
           },
         },
       ],

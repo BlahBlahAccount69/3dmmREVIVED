@@ -114,6 +114,8 @@ export interface TemplateRig {
   baseScale: number;
 }
 
+export type RenderMode = 'noShading' | 'shaded' | 'brender';
+
 export interface LoadedBackgroundView {
   bkgdCno: number;
   bkgdName: string;
@@ -129,6 +131,7 @@ export interface LoadedBackgroundView {
   camQuaternion: THREE.Quaternion;
   camForwardXZ: THREE.Vector3;
   camRightXZ: THREE.Vector3;
+  palette: Palette256;
   backdropDataUrl: string | null;
   zbmpDepthTexture: THREE.DataTexture | null;
   lights: { type: number; color: number; intensity: number; matrix: THREE.Matrix4 }[];
@@ -1260,9 +1263,10 @@ export function applyCostumeToRig(
           meshes[iprt].material = cloned;
           const std = cloned as THREE.MeshStandardMaterial;
           rig.baseMaterialColors[iprt] = std.color ? std.color.clone() : new THREE.Color(0xffffff);
-          if (rig.root.userData.enableShading === false) {
-            applyObjectShadingMode(meshes[iprt], false);
-          }
+          applyObjectShadingMode(
+            meshes[iprt],
+            (rig.root.userData.renderMode as RenderMode) || 'noShading'
+          );
         }
         ibmtl++;
       }
@@ -1285,9 +1289,10 @@ export function applyCostumeToRig(
             meshes[iprt].material = cloned;
             const std = cloned as THREE.MeshStandardMaterial;
             rig.baseMaterialColors[iprt] = std.color ? std.color.clone() : new THREE.Color(0xffffff);
-            if (rig.root.userData.enableShading === false) {
-              applyObjectShadingMode(meshes[iprt], false);
-            }
+            applyObjectShadingMode(
+              meshes[iprt],
+              (rig.root.userData.renderMode as RenderMode) || 'noShading'
+            );
           }
         }
       });
@@ -1798,16 +1803,14 @@ export function applyTdtActionTransform(
 }
 
 /**
- * Toggles between:
- * - No Shading Mode (`enableShading === false`, default):
- *   - Textured objects (`map !== null`): unlit `MeshBasicMaterial` (no lighting/shading attenuation)
- *   - Untextured objects (`map === null`): lit `MeshStandardMaterial` with `flatShading: true`
- *   - Shadows OFF
- * - Smooth Shading + Shadows (`enableShading === true`):
- *   - All objects use lit `MeshStandardMaterial` with `flatShading: false` and shadows ON.
+ * Switches materials across:
+ * - 'noShading' (default): Textured objects unlit (`MeshBasicMaterial`), untextured `flatShading: true`, shadows OFF
+ * - 'shaded': All objects smooth Gouraud lit (`MeshStandardMaterial`, `flatShading: false`) + shadows ON
+ * - 'brender': Classic 3DMM BRender look (`flatShading: false` smooth lit without real-time shadows; paired with 544x306 dithered 8-bit palette pass in Viewport3D)
  */
-export function applyObjectShadingMode(root: THREE.Object3D, enableShading: boolean) {
-  root.userData.enableShading = enableShading;
+export function applyObjectShadingMode(root: THREE.Object3D, renderMode: RenderMode) {
+  root.userData.renderMode = renderMode;
+  const castShadows = renderMode === 'shaded';
   root.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (!mesh.isMesh) return;
@@ -1827,7 +1830,7 @@ export function applyObjectShadingMode(root: THREE.Object3D, enableShading: bool
     }
 
     const isTextured = Boolean(litMat.map);
-    if (enableShading) {
+    if (renderMode === 'shaded' || renderMode === 'brender') {
       if (litMat.flatShading) {
         litMat.flatShading = false;
         litMat.needsUpdate = true;
@@ -1868,8 +1871,8 @@ export function applyObjectShadingMode(root: THREE.Object3D, enableShading: bool
       }
     }
 
-    mesh.castShadow = enableShading;
-    mesh.receiveShadow = enableShading;
+    mesh.castShadow = castShadows;
+    mesh.receiveShadow = castShadows;
   });
 }
 
@@ -2004,58 +2007,111 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
     testCam.updateMatrixWorld();
     testCam.matrixWorldInverse.copy(testCam.matrixWorld).invert();
 
-    const isVisibleStagePoint = (pt: THREE.Vector3) => {
+    const isVisibleStagePoint = (pt: THREE.Vector3, allowChestOnly = false) => {
       const dist = pt.distanceTo(camPosition);
       if (dist < Math.max(6, safeHither + 2) || dist > safeYon * 0.85) return false;
       const p = pt.clone().project(testCam);
-      if (p.z <= 0 || p.z >= 1 || Math.abs(p.x) > 0.72 || p.y < -0.92 || p.y > 0.48) return false;
+      const maxX = allowChestOnly ? 0.85 : 0.72;
+      const minY = allowChestOnly ? -1.18 : -0.92;
+      const maxY = allowChestOnly ? 0.55 : 0.48;
+      if (p.z <= 0 || p.z >= 1 || Math.abs(p.x) > maxX || p.y < minY || p.y > maxY) return false;
       if (!zbData) return true;
 
-      // Ensure chest (+5.0) and shins (+1.8) are NOT occluded by foreground ZBMP obstacles
-      for (const hOff of [5.0, 1.8]) {
+      // Tier 1 requires chest (+5.0) and shins (+1.8) unoccluded; Tier 2 (behind tables/counters/booths) requires chest (+5.0) unoccluded
+      const heights = allowChestOnly ? [5.0] : [5.0, 1.8];
+      const tol = allowChestOnly ? 0.0008 : 0.0005;
+      for (const hOff of heights) {
         const tp = new THREE.Vector3(pt.x, pt.y + hOff, pt.z).project(testCam);
         if (tp.z <= 0 || tp.z >= 1 || Math.abs(tp.x) > 0.95 || Math.abs(tp.y) > 0.95) return false;
         const px = Math.min(zbData.w - 1, Math.max(0, Math.round((tp.x * 0.5 + 0.5) * (zbData.w - 1))));
         const py = Math.min(zbData.h - 1, Math.max(0, Math.round((1 - (tp.y * 0.5 + 0.5)) * (zbData.h - 1))));
         const z16 = zbData.dv.getUint16(zbData.pixStart + (py * zbData.w + px) * 2, true);
         const zbNdc = z16 >= 32767 ? 1.0 : z16 / 32768.0;
-        if (tp.z > zbNdc + 0.0005) return false;
+        if (tp.z > zbNdc + tol) return false;
       }
       return true;
     };
 
-    let stageOrigin = aposes.find(isVisibleStagePoint)?.clone();
+    // Tier 1: strict authored APOS visibility & ZBMP clearance
+    let stageOrigin = aposes.find((pt) => isVisibleStagePoint(pt, false))?.clone();
+    // Tier 2: chest-visible authored APOS (handles behind tables/counters/desks/airplane seats/banisters)
+    if (!stageOrigin) {
+      stageOrigin = aposes.find((pt) => isVisibleStagePoint(pt, true))?.clone();
+    }
+    // Tier 3: floor plane raycast scan (strict then relaxed)
     if (!stageOrigin && zbData) {
-      // Search centered & lower-screen floor intersections for an unoccluded placement spot
       const vpInv = new THREE.Matrix4()
         .multiplyMatrices(testCam.projectionMatrix, testCam.matrixWorldInverse)
         .invert();
       const targetFloorY = apos.y;
-      let bestScore = Infinity;
-      const nyList = [-0.45, -0.3, -0.6, -0.15, -0.75, 0.0];
-      const nxList = [0, -0.22, 0.22, -0.45, 0.45, -0.65, 0.65];
-      for (const ny of nyList) {
-        for (const nx of nxList) {
-          const rayPt = new THREE.Vector3(nx, ny, 0.5).applyMatrix4(vpInv);
-          const dir = rayPt.sub(camPosition).normalize();
-          if (Math.abs(dir.y) > 0.02) {
-            const t = (targetFloorY - camPosition.y) / dir.y;
-            if (t >= Math.max(6, safeHither + 3) && t <= 160) {
-              const cand = camPosition.clone().addScaledVector(dir, t);
-              if (isVisibleStagePoint(cand)) {
-                const score = Math.abs(nx) * 2.0 + Math.abs(t - 26) * 0.04 + Math.abs(ny + 0.45);
-                if (score < bestScore) {
-                  bestScore = score;
-                  stageOrigin = cand;
+      for (const allowChestOnly of [false, true]) {
+        let bestScore = Infinity;
+        const nyList = [-0.45, -0.3, -0.6, -0.15, -0.75, 0.0, -0.88];
+        const nxList = [0, -0.22, 0.22, -0.45, 0.45, -0.65, 0.65];
+        for (const ny of nyList) {
+          for (const nx of nxList) {
+            const rayPt = new THREE.Vector3(nx, ny, 0.5).applyMatrix4(vpInv);
+            const dir = rayPt.sub(camPosition).normalize();
+            if (Math.abs(dir.y) > 0.02) {
+              const t = (targetFloorY - camPosition.y) / dir.y;
+              if (t >= Math.max(6, safeHither + 3) && t <= 160) {
+                const cand = camPosition.clone().addScaledVector(dir, t);
+                if (isVisibleStagePoint(cand, allowChestOnly)) {
+                  const score = Math.abs(nx) * 2.0 + Math.abs(t - 26) * 0.04 + Math.abs(ny + 0.45);
+                  if (score < bestScore) {
+                    bestScore = score;
+                    stageOrigin = cand;
+                  }
                 }
               }
             }
           }
         }
+        if (stageOrigin) break;
       }
     }
+    // Tier 4: ZBMP visible-surface unprojection across central/lower screen band
+    if (!stageOrigin && zbData) {
+      const vpInv = new THREE.Matrix4()
+        .multiplyMatrices(testCam.projectionMatrix, testCam.matrixWorldInverse)
+        .invert();
+      let bestScore = Infinity;
+      const nySamples = [-0.45, -0.3, -0.6, -0.15, -0.75, 0.0];
+      const nxSamples = [0, -0.2, 0.2, -0.4, 0.4];
+      for (const ny of nySamples) {
+        for (const nx of nxSamples) {
+          const px = Math.min(zbData.w - 1, Math.max(0, Math.round((nx * 0.5 + 0.5) * (zbData.w - 1))));
+          const py = Math.min(zbData.h - 1, Math.max(0, Math.round((1 - (ny * 0.5 + 0.5)) * (zbData.h - 1))));
+          const z16 = zbData.dv.getUint16(zbData.pixStart + (py * zbData.w + px) * 2, true);
+          let cand: THREE.Vector3;
+          let dist: number;
+          if (z16 >= 32767) {
+            const rayPt = new THREE.Vector3(nx, ny, 0.5).applyMatrix4(vpInv);
+            const dir = rayPt.sub(camPosition).normalize();
+            dist = 24;
+            cand = camPosition.clone().addScaledVector(dir, dist);
+          } else {
+            const ndcZ = Math.max(0.01, Math.min(0.995, (z16 / 32768.0) - 0.004));
+            const surfPt = new THREE.Vector3(nx, ny, ndcZ).applyMatrix4(vpInv);
+            dist = surfPt.distanceTo(camPosition);
+            if (dist < Math.max(6, safeHither + 2) || dist > 160) continue;
+            // Step slightly toward camera & rest on floor/surface
+            const towardCam = camPosition.clone().sub(surfPt).normalize().multiplyScalar(2.5);
+            cand = surfPt.clone().add(towardCam);
+            if (Math.abs(cand.y - apos.y) < 3.5) cand.y = apos.y;
+          }
+          if (isVisibleStagePoint(cand, true)) {
+            const score = Math.abs(nx) * 2.0 + Math.abs(dist - 24) * 0.05 + Math.abs(ny + 0.45);
+            if (score < bestScore) {
+              bestScore = score;
+              stageOrigin = cand;
+            }
+          }
+        }
+      }
+    }
+    // Tier 5: safe camera-forward fallback
     if (!stageOrigin) {
-      // Fallback: project camera forward ~26 units at floor level y = apos.y
       const camFwd3 = new THREE.Vector3(0, 0, -1).applyQuaternion(camQuaternion);
       const tFloor =
         Math.abs(camFwd3.y) > 0.05 && (apos.y - camPosition.y) / camFwd3.y > 6
@@ -2083,6 +2139,7 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
       camQuaternion,
       camForwardXZ,
       camRightXZ,
+      palette,
       backdropDataUrl,
       zbmpDepthTexture,
       lights,
@@ -2103,25 +2160,123 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
 let preloadPromise: Promise<void> | null = null;
 
 /**
- * Lightly warms the opening scene view, SOUND.3TH (42 KB), and CHN2 archive headers/indexes
- * (~500 KB total) via HTTP Range requests so movies open immediately without a 76.5 MB stall.
+ * Eagerly preloads ALL Microsoft 3D Movie Maker studio assets at startup so zero camera views,
+ * actors, props, costumes, actions, 3D text fonts, materials, sounds, or MIDI SoundFont
+ * have to load lazily when first opened or viewed:
+ * - Full CHN2 archive buffers (BKGDS.3CN, TMPLS.3CN, MTRLS.3CN, TDFS.3CN, SNDS.3CN, SOUND.3TH)
+ * - All 12 scenes / 188 camera views (MBMP + ZBMP + palettes + lights)
+ * - All 45 actors & 21 props (all templates, all CMTL costumes, and all ACTN animations)
+ * - All 3D Text TDF fonts & printable ASCII glyph BMDLs + all MTRL material swatches
+ * - SoundFont MS_GS_Wavetable.sf2
  */
-export function preloadThreeDmmAssets(catalog: ThreeDmmCatalog): Promise<void> {
+export function preloadThreeDmmAssets(
+  catalog: ThreeDmmCatalog,
+  onProgress?: (done: number, total: number) => void
+): Promise<void> {
   if (preloadPromise) return preloadPromise;
 
   preloadPromise = (async () => {
-    const firstScene = catalog.scenes[0];
+    // 1. Download all full CHN2 archives + SoundFont upfront so every subsequent read is pure memory
     await Promise.allSettled([
-      firstScene?.views[0]
-        ? loadBackgroundView(firstScene.bkgdCno, firstScene.views[0].icam).catch(() => {})
-        : Promise.resolve(),
-      getArchive(assetUrl('3dmm/3dmovie/BKGDS.3CN'), false),
-      getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), false),
-      getArchive(assetUrl('3dmm/3dmovie/MTRLS.3CN'), false),
-      getArchive(assetUrl('3dmm/3dmovie/TDFS.3CN'), false),
-      getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), false),
+      loadBasePalette(),
+      getArchive(assetUrl('3dmm/3dmovie/BKGDS.3CN'), true),
+      getArchive(assetUrl('3dmm/3dmovie/TMPLS.3CN'), true),
+      getArchive(assetUrl('3dmm/3dmovie/MTRLS.3CN'), true),
+      getArchive(assetUrl('3dmm/3dmovie/TDFS.3CN'), true),
+      getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), true),
       getArchive(assetUrl('3dmm/3dmovie/SOUND.3TH'), true),
+      fetch(assetUrl('3dmm/soundfont/MS_GS_Wavetable.sf2')),
     ]);
+
+    const allViews: { bkgdCno: number; icam: number }[] = [];
+    for (const sc of catalog.scenes) {
+      for (const v of sc.views) {
+        allViews.push({ bkgdCno: sc.bkgdCno, icam: v.icam });
+      }
+    }
+    const allTmplCnos = Array.from(
+      new Set([
+        ...catalog.actors.map((a) => a.tmplCno),
+        ...catalog.props.map((p) => p.tmplCno),
+      ])
+    );
+
+    const tdfs = await getArchive(assetUrl('3dmm/3dmovie/TDFS.3CN'), true).catch(() => null);
+    const allTdfCnos = tdfs
+      ? Array.from(new Set(tdfs.getChunksByType('TDF ').map((m) => m.cno)))
+      : TDF_FONT_OPTIONS.map((f) => f.tdfCno);
+    const mtrlsCn = await getArchive(assetUrl('3dmm/3dmovie/MTRLS.3CN'), true).catch(() => null);
+    const allMtrlCnos = mtrlsCn ? mtrlsCn.getChunksByType('MTRL').map((m) => m.cno) : [];
+
+    const totalTasks = Math.max(
+      1,
+      allViews.length + allTmplCnos.length + allTdfCnos.length + 1
+    );
+    let done = 0;
+    const tick = () => {
+      done++;
+      onProgress?.(done, totalTasks);
+    };
+    onProgress?.(0, totalTasks);
+
+    const runBatch = async <T,>(
+      items: T[],
+      concurrency: number,
+      worker: (item: T) => Promise<void>
+    ) => {
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (idx < items.length) {
+          const item = items[idx++];
+          try {
+            await worker(item);
+          } catch {
+            // keep preloading remaining items cleanly
+          } finally {
+            tick();
+          }
+        }
+      });
+      await Promise.all(workers);
+    };
+
+    // Priority: opening views first, then remaining 188 camera views
+    await runBatch(allViews, 12, async ({ bkgdCno, icam }) => {
+      await loadBackgroundView(bkgdCno, icam);
+    });
+
+    // All 45 actors & 21 props: template + all CMTL costumes + all ACTN actions
+    await runBatch(allTmplCnos, 6, async (tmplCno) => {
+      const tmpl = await loadTemplate(tmplCno);
+      await ensureTemplateCostumes(tmpl);
+      await Promise.all(tmpl.actions.map((a) => loadAction(tmpl, a.anid).catch(() => null)));
+    });
+
+    // All TDF fonts & printable ASCII glyph BMDLs
+    await runBatch(allTdfCnos, 4, async (tdfCno) => {
+      const font = await loadTdfFont(tdfCno);
+      if (font && tdfs) {
+        const tdfMeta = tdfs.getChunkMeta('TDF ', font.tdfCno);
+        if (tdfMeta) {
+          for (let code = 32; code <= 126; code++) {
+            if (font.glyphGeos.has(code)) continue;
+            const kid = tdfs.findKid(tdfMeta, 'BMDL', code);
+            if (kid) {
+              const bytes = await tdfs.readChunk('BMDL', kid.cno);
+              font.glyphGeos.set(code, parseBmdlGeometry(bytes));
+            }
+          }
+        }
+      }
+    });
+
+    // All MTRL swatches & direct materials
+    try {
+      await loadTdtMaterialSwatches();
+      await Promise.all(allMtrlCnos.map((cno) => loadDirectMtrl(cno).catch(() => null)));
+    } finally {
+      tick();
+    }
   })().catch((err) => {
     preloadPromise = null;
     throw err;

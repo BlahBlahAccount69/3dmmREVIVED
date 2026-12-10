@@ -26,6 +26,7 @@ import {
   loadTemplate,
   normalizeTdtActionName,
   ParsedAction,
+  RenderMode,
   TemplateRig,
 } from '../services/threeDmmEngine';
 import { sound3DMM } from '../services/soundLibrary';
@@ -203,7 +204,7 @@ interface Viewport3DProps {
   renderFrame?: number;
   isPlaying?: boolean;
   enableInterpolation?: boolean;
-  enableShading?: boolean;
+  renderMode?: RenderMode;
   livePlayheadRef?: React.MutableRefObject<LivePlayheadState>;
   selectedEntityId: string | null;
   onSelectEntity: (id: string | null, type: StageEntityType | null) => void;
@@ -729,32 +730,42 @@ function computeScrollingTransform(
   // Original Microsoft 3DMM (TBOX.CPP kdypScroll=1, MOVIE.CPP kdtsScrolling=5, FRAMEDEF.H kdtimSecond=60):
   // 1 stage px every 5/60 s = 12 stage-px/sec across the 544px stage coordinate space
   const speedPxPerSec = Math.max(6, (stageWidthPx / 544) * 12);
+  // Keep finished credits visible inside the text box instead of scrolling completely offscreen
+  const stopY =
+    contentH > 0 && contentH <= boxH
+      ? Math.max(4, (boxH - contentH) * 0.5)
+      : Math.min(8, boxH - Math.max(contentH, 12) - 8);
 
   if (isCompleted) {
-    const offY = -(Math.max(contentH, boxH) + 32);
     return {
-      transform: `translate3d(0, ${offY.toFixed(1)}px, 0)`,
-      yPx: offY,
+      transform: `translate3d(0, ${stopY.toFixed(1)}px, 0)`,
+      yPx: stopY,
       finished: true,
-      hidden: true,
+      hidden: false,
     };
   }
 
   let yPx: number;
+  let finished = false;
   if (isPlayingNow && isScrollHoldActive) {
     const elapsed = Math.max(0, scrollElapsedSec ?? 0);
-    yPx = boxH * 0.78 - elapsed * speedPxPerSec;
+    const rawY = boxH * 0.78 - elapsed * speedPxPerSec;
+    if (contentH > 0 && rawY <= stopY) {
+      yPx = stopY;
+      finished = true;
+    } else {
+      yPx = rawY;
+    }
   } else {
     // Paused / scrubbing / static preview: hold cleanly visible inside box without re-scrolling across frames
     yPx = Math.min(boxH * 0.52, Math.max(4, boxH - Math.min(contentH || 40, boxH * 0.48) - 6));
   }
 
-  const finished = isPlayingNow && isScrollHoldActive && contentH > 0 && yPx + contentH <= -6;
   return {
     transform: `translate3d(0, ${yPx.toFixed(1)}px, 0)`,
     yPx,
     finished,
-    hidden: finished,
+    hidden: false,
   };
 }
 
@@ -767,7 +778,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   renderFrame,
   isPlaying = false,
   enableInterpolation = false,
-  enableShading = false,
+  renderMode = 'noShading',
   livePlayheadRef,
   selectedEntityId,
   onSelectEntity,
@@ -825,6 +836,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const brenderPaletteTexRef = useRef<THREE.DataTexture | null>(null);
+  const renderSceneWithModeRef = useRef<() => void>(() => {});
   const depthPrePassMatRef = useRef<THREE.ShaderMaterial | null>(null);
   const depthPrePassMeshRef = useRef<THREE.Mesh | null>(null);
   const floorShadowMatRef = useRef<THREE.ShaderMaterial | null>(null);
@@ -874,8 +887,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   isPlayingRef.current = isPlaying;
   const enableInterpolationRef = useRef(enableInterpolation);
   enableInterpolationRef.current = enableInterpolation;
-  const enableShadingRef = useRef(enableShading);
-  enableShadingRef.current = enableShading;
+  const renderModeRef = useRef<RenderMode>(renderMode);
+  renderModeRef.current = renderMode;
   const livePlayheadPropRef = useRef(livePlayheadRef);
   livePlayheadPropRef.current = livePlayheadRef;
   const applyStageAtFrameRef = useRef<(evalFrame: number) => void>(() => {});
@@ -984,7 +997,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     renderer.setSize(width, height);
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.shadowMap.enabled = enableShadingRef.current;
+    renderer.shadowMap.enabled = renderModeRef.current === 'shaded';
     renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.domElement.style.touchAction = 'none';
     renderer.domElement.style.width = '100%';
@@ -1221,6 +1234,126 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(yellowOutlineBox);
     yellowOutlineBoxRef.current = yellowOutlineBox;
 
+    // Authentic 544x306 Blazing Renderer Engine (BRender): 4x4 Bayer ordered dither + 256-color palette quantization
+    const brenderTarget = new THREE.WebGLRenderTarget(TRANSITION_STAGE_W, TRANSITION_STAGE_H, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    brenderTarget.texture.generateMipmaps = false;
+
+    const paletteRgba = new Uint8Array(256 * 4);
+    for (let i = 0; i < 256; i++) {
+      paletteRgba[i * 4 + 0] = i;
+      paletteRgba[i * 4 + 1] = i;
+      paletteRgba[i * 4 + 2] = i;
+      paletteRgba[i * 4 + 3] = 255;
+    }
+    const brenderPaletteTex = new THREE.DataTexture(paletteRgba, 256, 1, THREE.RGBAFormat);
+    brenderPaletteTex.colorSpace = THREE.NoColorSpace;
+    brenderPaletteTex.minFilter = THREE.NearestFilter;
+    brenderPaletteTex.magFilter = THREE.NearestFilter;
+    brenderPaletteTex.generateMipmaps = false;
+    brenderPaletteTex.needsUpdate = true;
+    brenderPaletteTexRef.current = brenderPaletteTex;
+
+    const brenderBlitScene = new THREE.Scene();
+    const brenderOrthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const brenderBlitMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: brenderTarget.texture },
+        uPalette: { value: brenderPaletteTex },
+        uRes: { value: new THREE.Vector2(TRANSITION_STAGE_W, TRANSITION_STAGE_H) },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform sampler2D uPalette;
+        uniform vec2 uRes;
+        varying vec2 vUv;
+
+        float bayer4(vec2 pos) {
+          int x = int(mod(pos.x, 4.0));
+          int y = int(mod(pos.y, 4.0));
+          int idx = y * 4 + x;
+          if (idx == 0) return -0.46875;
+          if (idx == 1) return 0.03125;
+          if (idx == 2) return -0.34375;
+          if (idx == 3) return 0.15625;
+          if (idx == 4) return 0.28125;
+          if (idx == 5) return -0.21875;
+          if (idx == 6) return 0.40625;
+          if (idx == 7) return -0.09375;
+          if (idx == 8) return -0.28125;
+          if (idx == 9) return 0.21875;
+          if (idx == 10) return -0.40625;
+          if (idx == 11) return 0.09375;
+          if (idx == 12) return 0.46875;
+          if (idx == 13) return -0.03125;
+          if (idx == 14) return 0.34375;
+          return -0.15625;
+        }
+
+        void main() {
+          vec2 pixUv = (floor(vUv * uRes) + 0.5) / uRes;
+          vec4 src = texture2D(tDiffuse, pixUv);
+          if (src.a < 0.12) discard;
+
+          vec3 lin = clamp(src.rgb / max(src.a, 0.001), 0.0, 1.0);
+          vec3 srgb = pow(lin, vec3(1.0 / 2.2));
+          float d = bayer4(floor(vUv * uRes)) * 0.085;
+          vec3 target = clamp(srgb + vec3(d), 0.0, 1.0);
+
+          vec3 bestCol = target;
+          float bestDist = 9999.0;
+          // Search BRender scene palette entries (indices 10..245 active scene/object palette + endpoints)
+          for (int i = 0; i < 256; i++) {
+            if (i > 0 && i < 10) continue;
+            if (i > 245 && i < 255) continue;
+            vec3 palCol = texture2D(uPalette, vec2((float(i) + 0.5) / 256.0, 0.5)).rgb;
+            vec3 diff = target - palCol;
+            float dist = dot(diff * vec3(1.15, 1.35, 0.95), diff);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestCol = palCol;
+            }
+          }
+
+          gl_FragColor = vec4(bestCol, 1.0);
+        }
+      `,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const brenderQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), brenderBlitMat);
+    brenderQuad.frustumCulled = false;
+    brenderBlitScene.add(brenderQuad);
+
+    const renderSceneWithMode = () => {
+      if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+      if (renderModeRef.current === 'brender') {
+        const prevTarget = rendererRef.current.getRenderTarget();
+        rendererRef.current.setRenderTarget(brenderTarget);
+        rendererRef.current.clear();
+        rendererRef.current.render(sceneRef.current, cameraRef.current);
+        rendererRef.current.setRenderTarget(prevTarget);
+        rendererRef.current.render(brenderBlitScene, brenderOrthoCam);
+      } else {
+        rendererRef.current.setRenderTarget(null);
+        rendererRef.current.render(sceneRef.current, cameraRef.current);
+      }
+    };
+    renderSceneWithModeRef.current = renderSceneWithMode;
+
     let frameId = 0;
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1249,9 +1382,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           applyStageAtFrameRef.current(live.renderFrame);
         }
       }
-      if (rendererRef.current && sceneRef.current && cameraRef.current) {
-        rendererRef.current.render(sceneRef.current, cameraRef.current);
-      }
+      renderSceneWithMode();
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
     };
@@ -1278,6 +1409,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       clearTimeout(frameId);
       ro.disconnect();
       window.removeEventListener('resize', handleResize);
+      brenderTarget.dispose();
+      brenderPaletteTex.dispose();
+      brenderQuad.geometry.dispose();
+      brenderBlitMat.dispose();
       depthGeo.dispose();
       depthMat.dispose();
       floorShadowGeo.dispose();
@@ -1328,10 +1463,22 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
       }
 
+      if (brenderPaletteTexRef.current && bgView.palette) {
+        const palData = brenderPaletteTexRef.current.image.data as Uint8Array;
+        for (let i = 0; i < 256; i++) {
+          palData[i * 4 + 0] = bgView.palette[i * 3 + 0] ?? 0;
+          palData[i * 4 + 1] = bgView.palette[i * 3 + 1] ?? 0;
+          palData[i * 4 + 2] = bgView.palette[i * 3 + 2] ?? 0;
+          palData[i * 4 + 3] = 255;
+        }
+        brenderPaletteTexRef.current.needsUpdate = true;
+      }
+
       if (depthPrePassMatRef.current && depthPrePassMeshRef.current) {
         depthPrePassMatRef.current.uniforms.uZbmp.value = bgView.zbmpDepthTexture;
         depthPrePassMeshRef.current.visible = Boolean(bgView.zbmpDepthTexture);
       }
+      const shadowsOn = renderModeRef.current === 'shaded';
       if (floorShadowMatRef.current && floorShadowMeshRef.current && cameraRef.current) {
         const vp = new THREE.Matrix4().multiplyMatrices(
           cameraRef.current.projectionMatrix,
@@ -1340,13 +1487,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         floorShadowMatRef.current.uniforms.uZbmp.value = bgView.zbmpDepthTexture;
         floorShadowMatRef.current.uniforms.uInvViewProj.value.copy(vp).invert();
         floorShadowMeshRef.current.visible =
-          enableShadingRef.current && Boolean(bgView.zbmpDepthTexture);
+          shadowsOn && Boolean(bgView.zbmpDepthTexture);
       }
 
       if (shadowPlaneRef.current) {
         shadowPlaneRef.current.position.copy(bgView.stageOrigin);
         shadowPlaneRef.current.visible =
-          enableShadingRef.current && !bgView.zbmpDepthTexture;
+          shadowsOn && !bgView.zbmpDepthTexture;
       }
 
       // Aim directional shadow frustum cleanly around the active stage origin
@@ -1461,9 +1608,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                 type: 'actor',
                 tmplCno: actor.tmplCno,
                 appliedCostumeKey: costumeKey,
-                enableShading: enableShadingRef.current,
+                renderMode: renderModeRef.current,
               };
-              applyObjectShadingMode(rig.root, enableShadingRef.current);
+              applyObjectShadingMode(rig.root, renderModeRef.current);
               group.add(rig.root);
               existing.set(actor.id, rig);
               if (!cancelled) setSyncVersion((v) => v + 1);
@@ -1474,7 +1621,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               }
               rig.root.userData.appliedCostumeKey = costumeKey;
               applyCostumeToRig(rig, actor.costumeCmids || [], actor.costumeMtrls);
-              applyObjectShadingMode(rig.root, enableShadingRef.current);
+              applyObjectShadingMode(rig.root, renderModeRef.current);
             }
 
             const neededAnids = new Set<number>([actor.anid]);
@@ -1553,9 +1700,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                 type: 'prop',
                 tmplCno: prop.tmplCno,
                 appliedCostumeKey: costumeKey,
-                enableShading: enableShadingRef.current,
+                renderMode: renderModeRef.current,
               };
-              applyObjectShadingMode(rig.root, enableShadingRef.current);
+              applyObjectShadingMode(rig.root, renderModeRef.current);
               group.add(rig.root);
               existing.set(prop.id, rig);
               if (!cancelled) setSyncVersion((v) => v + 1);
@@ -1566,7 +1713,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               }
               rig.root.userData.appliedCostumeKey = costumeKey;
               applyCostumeToRig(rig, prop.costumeCmids || [], prop.costumeMtrls);
-              applyObjectShadingMode(rig.root, enableShadingRef.current);
+              applyObjectShadingMode(rig.root, renderModeRef.current);
             }
 
             const tmpl = rig.template;
@@ -1650,7 +1797,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             specKey,
             baseColor: grp.userData.baseColor,
           };
-          applyObjectShadingMode(grp, enableShadingRef.current);
+          applyObjectShadingMode(grp, renderModeRef.current);
           container.add(grp);
           existing.set(tdt.id, grp);
         } catch (err) {
@@ -1668,24 +1815,25 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
   }, [sceneData.tdtTexts]);
 
-  // Apply Shading ON / OFF cleanly across all loaded rigs, 3D words, and ZBMP floor shadows
+  // Apply RenderMode (No Shading / Shaded / Original Blazing Renderer) cleanly across rigs, 3D words, and shadows
   useEffect(() => {
+    const shadowsOn = renderMode === 'shaded';
     if (rendererRef.current) {
-      rendererRef.current.shadowMap.enabled = enableShading;
+      rendererRef.current.shadowMap.enabled = shadowsOn;
     }
     if (floorShadowMeshRef.current) {
       floorShadowMeshRef.current.visible =
-        enableShading && Boolean(bgViewRef.current?.zbmpDepthTexture);
+        shadowsOn && Boolean(bgViewRef.current?.zbmpDepthTexture);
     }
     if (shadowPlaneRef.current) {
       shadowPlaneRef.current.visible =
-        enableShading && !bgViewRef.current?.zbmpDepthTexture;
+        shadowsOn && !bgViewRef.current?.zbmpDepthTexture;
     }
-    applyObjectShadingMode(actorsGroupRef.current, enableShading);
-    applyObjectShadingMode(propsGroupRef.current, enableShading);
-    applyObjectShadingMode(tdtContainerRef.current, enableShading);
+    applyObjectShadingMode(actorsGroupRef.current, renderMode);
+    applyObjectShadingMode(propsGroupRef.current, renderMode);
+    applyObjectShadingMode(tdtContainerRef.current, renderMode);
     setSyncVersion((v) => v + 1);
-  }, [enableShading]);
+  }, [renderMode]);
 
   // Evaluate stage pose, cels, transforms, 3D text animations & scrolling 2D text at any frame
   applyStageAtFrameRef.current = (evalFrame: number) => {
@@ -2536,7 +2684,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         : Math.floor((renderFrame ?? currentFrame) + 1e-6));
   const activeTextBoxes = (sceneData.textBoxes || []).filter((tb) => {
     if (scrollEvalFrame < tb.startFrame || scrollEvalFrame > tb.endFrame) return false;
-    if (tb.isScrolling && isPlaying && liveForText?.completedScrollIds?.[tb.id]) return false;
     return true;
   });
 

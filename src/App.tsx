@@ -24,6 +24,7 @@ import {
   loadThreeDmmCatalog,
   preloadMovieAssets,
   preloadThreeDmmAssets,
+  RenderMode,
   ThreeDmmCatalog,
 } from './services/threeDmmEngine';
 import { loadOfficial3mmMovie, OFFICIAL_SAMPLE_MOVIES } from './services/movie3mmParser';
@@ -31,19 +32,20 @@ import { exportMovieTo3mmBytes } from './services/movie3mmWriter';
 import { CatalogSoundItem, importAudioOrMidiFile, sound3DMM } from './services/soundLibrary';
 import { generateAiMovie, generatePlotForMovie, UserAiAudioInput } from './services/aiMovieGenerator';
 import {
+  clearLegacyCustomSoundsStorage,
   clearWatchedMovieStorage,
   inferCueCategory,
   isCustomAudioCue,
-  loadCustomSoundsFromStorage,
-  loadWatchedMovieFromStorage,
+  loadWatchedMovieStateFromStorage,
+  ProjectAudioItem,
   saveWatchedMovieToStorage,
-  StoredCustomSound,
-  upsertCustomSoundInStorage,
 } from './services/watchedMovieStorage';
 import {
   LivePlayheadState,
   resolveActiveCameraAtFrame,
+  resolveActorActionAtFrame,
   resolveInterpolatedKeyframe,
+  resolvePropActionAtFrame,
   resolveTdtActionAtFrame,
   StageEntityType,
   TransitionOverlayState,
@@ -57,9 +59,67 @@ import { AudioImportModal } from './components/AudioImportModal';
 import { assetUrl } from './utils/assetUrl';
 import { BookOpen, FilePlus, Film, FolderOpen, Play, RefreshCw, Save, Settings, Sparkles, Upload, X } from 'lucide-react';
 
+type ClipboardEntityPayload =
+  | {
+      kind: 'actor';
+      label: string;
+      tmplCno: number;
+      name: string;
+      costumeCmids?: number[];
+      basePose: KeyframePosition;
+      relKeyframes: Array<{ relFrame: number; pos: KeyframePosition }>;
+      baseAction: { anid: number; actionName: string; celOffset?: number; freeze?: boolean };
+      relActionKeyframes: Array<{
+        relFrame: number;
+        val: { anid: number; actionName: string; celOffset?: number; freeze?: boolean };
+      }>;
+    }
+  | {
+      kind: 'prop';
+      label: string;
+      tmplCno: number;
+      name: string;
+      costumeCmids?: number[];
+      basePose: KeyframePosition;
+      relKeyframes: Array<{ relFrame: number; pos: KeyframePosition }>;
+      baseAction: { action: PropAction; anid?: number; celOffset?: number; freeze?: boolean };
+      relActionKeyframes: Array<{
+        relFrame: number;
+        val: { action: PropAction; anid?: number; celOffset?: number; freeze?: boolean };
+      }>;
+    }
+  | {
+      kind: 'tdt';
+      label: string;
+      text: string;
+      tdfCno: number;
+      tdts: number;
+      mtrlCno?: number;
+      basePose: KeyframePosition;
+      relKeyframes: Array<{ relFrame: number; pos: KeyframePosition }>;
+      baseAction: { action: TdtAction | string; celOffset?: number; freeze?: boolean };
+      relActionKeyframes: Array<{
+        relFrame: number;
+        val: { action: TdtAction | string; celOffset?: number; freeze?: boolean };
+      }>;
+    }
+  | {
+      kind: 'tbox';
+      label: string;
+      box: Omit<ScreenTextBox, 'id'>;
+      span: number;
+    };
+
 export default function App() {
-  const [restoredWatchedMovie] = useState<Movie | null>(() => loadWatchedMovieFromStorage());
+  const [restoredWatchedState] = useState(() => loadWatchedMovieStateFromStorage());
+  const restoredWatchedMovie = restoredWatchedState?.movie ?? null;
   const [movie, setMovie] = useState<Movie>(() => restoredWatchedMovie ?? createDefaultMovie());
+  const [projectAudioLibrary, setProjectAudioLibrary] = useState<ProjectAudioItem[]>(
+    () => restoredWatchedState?.projectAudioLibrary ?? []
+  );
+  const projectAudioLibraryRef = useRef<ProjectAudioItem[]>(projectAudioLibrary);
+  projectAudioLibraryRef.current = projectAudioLibrary;
+  const [clipboardEntity, setClipboardEntity] = useState<ClipboardEntityPayload | null>(null);
   const [catalog, setCatalog] = useState<ThreeDmmCatalog>({
     actors: [],
     props: [],
@@ -96,7 +156,7 @@ export default function App() {
   const [rotateMode, setRotateMode] = useState(false);
   const [isRecordingMovement, setIsRecordingMovement] = useState(false);
   const [enableInterpolation, setEnableInterpolation] = useState(false);
-  const [enableShading, setEnableShading] = useState(false);
+  const [renderMode, setRenderMode] = useState<RenderMode>('noShading');
   const [clearAudio, setClearAudio] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [mobileTab, setMobileTab] = useState<'stage' | 'cast'>('stage');
@@ -107,7 +167,6 @@ export default function App() {
   const [aiAttachedAudio, setAiAttachedAudio] = useState<UserAiAudioInput[]>([]);
   const [isUploadingAiAudio, setIsUploadingAiAudio] = useState(false);
   const [aiAudioError, setAiAudioError] = useState<string | null>(null);
-  const [aiSavedAudioList, setAiSavedAudioList] = useState<StoredCustomSound[]>([]);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [isGeneratingPlot, setIsGeneratingPlot] = useState(false);
@@ -165,7 +224,7 @@ export default function App() {
     playheadRef.current.scrollElapsedSec = 0;
   }
 
-  // Persist active movie across edits, imports, sounds, and page reloads (sounds stay scoped to active movie only)
+  // Persist active movie & active project audio library across reloads (strictly cleared on New or loading/generating another movie)
   useEffect(() => {
     if (isFirstMovieRenderRef.current) {
       isFirstMovieRenderRef.current = false;
@@ -174,15 +233,15 @@ export default function App() {
     if (movie.scenes.length === 0) return;
     isWatchedMovieActiveRef.current = true;
     const timer = window.setTimeout(() => {
-      saveWatchedMovieToStorage(movie);
+      saveWatchedMovieToStorage(movie, projectAudioLibrary);
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [movie, restoredWatchedMovie]);
+  }, [movie, projectAudioLibrary, restoredWatchedMovie]);
 
   useEffect(() => {
     const flushWatched = () => {
       if ((isWatchedMovieActiveRef.current || isPlaying) && movieRef.current.scenes.length > 0) {
-        saveWatchedMovieToStorage(movieRef.current);
+        saveWatchedMovieToStorage(movieRef.current, projectAudioLibraryRef.current);
       }
     };
     window.addEventListener('pagehide', flushWatched);
@@ -193,8 +252,9 @@ export default function App() {
     };
   }, [isPlaying]);
 
-  // Load real 3DMM Catalog & preload scenes, views, templates, sound catalog, UI WAVs, and MS GS Wavetable SoundFont
+  // Load real 3DMM Catalog & eagerly preload ALL scenes, 188 camera views, cast/props, TDFs, MTRLs, sound catalog, UI WAVs, and MS GS Wavetable SoundFont upfront
   useEffect(() => {
+    clearLegacyCustomSoundsStorage();
     void sound3DMM
       .loadSoundCatalog()
       .then((list) => setSoundCatalog(list))
@@ -212,13 +272,17 @@ export default function App() {
       .then((cat) => {
         setCatalog(cat);
         setStatusMessage(
-          `Loaded ${cat.actors.length} Actors, ${cat.props.length} Props, ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views).`
+          `Loaded ${cat.actors.length} Actors, ${cat.props.length} Props, ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views). Preloading all 3DMM assets...`
         );
-        void preloadThreeDmmAssets(cat).then(() => {
+        void preloadThreeDmmAssets(cat, (done, total) => {
+          setStatusMessage(
+            `Preloading all 3DMM scenes, views, cast, 3D fonts & audio (${done}/${total})...`
+          );
+        }).then(() => {
           setStatusMessage(
             restoredWatchedMovie
-              ? `Restored watched movie "${movieRef.current.title}" (${movieRef.current.scenes.length} scene${movieRef.current.scenes.length === 1 ? '' : 's'}) — Ready.`
-              : `Ready — ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views), ${cat.actors.length} Actors & ${cat.props.length} Props.`
+              ? `Restored "${movieRef.current.title}" (${movieRef.current.scenes.length} scene${movieRef.current.scenes.length === 1 ? '' : 's'}) — All assets ready.`
+              : `All assets preloaded — ${cat.scenes.length} Scenes (${cat.scenes.reduce((n, s) => n + s.views.length, 0)} Views), ${cat.actors.length} Actors & ${cat.props.length} Props ready.`
           );
         });
       })
@@ -230,9 +294,13 @@ export default function App() {
 
   const triggerAudiosForFrame = (scene: Scene | undefined, frame: number) => {
     if (!scene) return;
-    const cues = scene.audios.filter((a) => a.frame === frame);
+    const isStop = (c: ImportedAudioCue) =>
+      Boolean(c.isStopper || c.msndCno === 12707 || c.msndCno === 16385 || c.msndCno === 20479);
+    const cues = scene.audios
+      .filter((a) => a.frame === frame)
+      .sort((a, b) => (isStop(b) ? 1 : 0) - (isStop(a) ? 1 : 0));
     for (const cue of cues) {
-      if (cue.waitForFinish && cue.audioData && !cue.loop) {
+      if (!isStop(cue) && cue.waitForFinish && cue.audioData && !cue.loop) {
         sound3DMM.markPendingVoice(cue.id);
       }
       void sound3DMM.playCue(cue);
@@ -279,7 +347,7 @@ export default function App() {
               setStatusMessage(
                 `Playing Scene ${nextSceneIdx + 1}/${scenes.length}: ${nextSceneObj.sceneName}`
               );
-              saveWatchedMovieToStorage(movieRef.current);
+              saveWatchedMovieToStorage(movieRef.current, projectAudioLibraryRef.current);
               tr.phase = 'in';
               tr.elapsed = 0;
               tr.duration = 0.72;
@@ -430,7 +498,7 @@ export default function App() {
               setStatusMessage(
                 `Playing Scene ${candidateNext + 1}/${scenes.length}: ${nextSceneObj.sceneName}`
               );
-              saveWatchedMovieToStorage(movieRef.current);
+              saveWatchedMovieToStorage(movieRef.current, projectAudioLibraryRef.current);
               activeTransitionRef.current = {
                 kind: 'dissolve',
                 phase: 'in',
@@ -474,7 +542,7 @@ export default function App() {
             setCurrentFrame(endFrame);
             setRenderFrame(endFrame);
             setIsPlaying(false);
-            saveWatchedMovieToStorage(movieRef.current);
+            saveWatchedMovieToStorage(movieRef.current, projectAudioLibraryRef.current);
             return;
           }
         }
@@ -490,7 +558,7 @@ export default function App() {
           setStatusMessage(
             `Playing Scene ${nextSceneIndex + 1}/${scenes.length}: ${scenes[nextSceneIndex].sceneName}`
           );
-          saveWatchedMovieToStorage(movieRef.current);
+          saveWatchedMovieToStorage(movieRef.current, projectAudioLibraryRef.current);
         }
 
         if (nextIntFrame !== intFrame || nextSceneIndex !== sceneIndex) {
@@ -535,12 +603,12 @@ export default function App() {
       setIsPlaying(false);
       setCurrentFrame(stoppedFrame);
       setRenderFrame(stoppedFrame);
-      saveWatchedMovieToStorage(movieRef.current);
+      saveWatchedMovieToStorage(movieRef.current, projectAudioLibraryRef.current);
       return;
     }
     setIsRecordingMovement(false);
     isWatchedMovieActiveRef.current = true;
-    saveWatchedMovieToStorage(movie);
+    saveWatchedMovieToStorage(movie, projectAudioLibraryRef.current);
     const atVeryEnd =
       currentSceneIndex >= movie.scenes.length - 1 &&
       currentFrame >= (currentScene?.totalFrames ?? 0);
@@ -602,6 +670,10 @@ export default function App() {
     setRotateMode(false);
     isWatchedMovieActiveRef.current = false;
     clearWatchedMovieStorage();
+    clearLegacyCustomSoundsStorage();
+    setProjectAudioLibrary([]);
+    setAiAttachedAudio([]);
+    setAiAudioError(null);
     setMovie({
       title: 'Untitled Movie',
       scenes: [],
@@ -1709,6 +1781,484 @@ export default function App() {
     }
   };
 
+  const snapshotSelectedEntity = (): ClipboardEntityPayload | null => {
+    if (!currentScene || !selectedEntityId || !selectedEntityType) return null;
+
+    if (selectedEntityType === 'actor') {
+      const actor = currentScene.actors.find((a) => a.id === selectedEntityId);
+      if (!actor) return null;
+      const resolvedPose = resolveInterpolatedKeyframe(
+        actor.keyframes,
+        currentFrame,
+        undefined,
+        enableInterpolation
+      );
+      const relKeyframes = Object.entries(actor.keyframes)
+        .map(([k, v]) => [Number(k), v] as const)
+        .filter(([fn]) => fn > currentFrame)
+        .sort(([a], [b]) => a - b)
+        .map(([fn, pos]) => ({ relFrame: fn - currentFrame, pos: { ...pos } }));
+      const resolvedAct = resolveActorActionAtFrame(actor, currentFrame);
+      const actMap = actor.actionKeyframes || { 0: { anid: actor.anid, actionName: actor.actionName } };
+      const relActionKeyframes = Object.entries(actMap)
+        .map(([k, v]) => [Number(k), v] as const)
+        .filter(([fn]) => fn > currentFrame)
+        .sort(([a], [b]) => a - b)
+        .map(([fn, val]) => ({ relFrame: fn - currentFrame, val: { ...val } }));
+      return {
+        kind: 'actor',
+        label: actor.name,
+        tmplCno: actor.tmplCno,
+        name: actor.name,
+        ...(actor.costumeCmids ? { costumeCmids: [...actor.costumeCmids] } : {}),
+        basePose: { ...resolvedPose, visible: true },
+        relKeyframes,
+        baseAction: {
+          anid: resolvedAct.anid,
+          actionName: resolvedAct.actionName,
+          celOffset: resolvedAct.freeze
+            ? resolvedAct.celOffset
+            : resolvedAct.celOffset + Math.max(0, currentFrame - resolvedAct.startFrame),
+          freeze: resolvedAct.freeze,
+        },
+        relActionKeyframes,
+      };
+    }
+
+    if (selectedEntityType === 'prop') {
+      const prop = currentScene.props.find((p) => p.id === selectedEntityId);
+      if (!prop) return null;
+      const resolvedPose = resolveInterpolatedKeyframe(
+        prop.keyframes,
+        currentFrame,
+        undefined,
+        enableInterpolation
+      );
+      const relKeyframes = Object.entries(prop.keyframes)
+        .map(([k, v]) => [Number(k), v] as const)
+        .filter(([fn]) => fn > currentFrame)
+        .sort(([a], [b]) => a - b)
+        .map(([fn, pos]) => ({ relFrame: fn - currentFrame, pos: { ...pos } }));
+      const resolvedAct = resolvePropActionAtFrame(prop, currentFrame);
+      const actMap = prop.actionKeyframes || {
+        0: { action: prop.action, ...(prop.anid !== undefined ? { anid: prop.anid } : {}) },
+      };
+      const relActionKeyframes = Object.entries(actMap)
+        .map(([k, v]) => [Number(k), v] as const)
+        .filter(([fn]) => fn > currentFrame)
+        .sort(([a], [b]) => a - b)
+        .map(([fn, val]) => ({ relFrame: fn - currentFrame, val: { ...val } }));
+      return {
+        kind: 'prop',
+        label: prop.name,
+        tmplCno: prop.tmplCno,
+        name: prop.name,
+        ...(prop.costumeCmids ? { costumeCmids: [...prop.costumeCmids] } : {}),
+        basePose: { ...resolvedPose, visible: true },
+        relKeyframes,
+        baseAction: {
+          action: resolvedAct.action,
+          ...(resolvedAct.anid !== undefined ? { anid: resolvedAct.anid } : {}),
+          celOffset: resolvedAct.freeze
+            ? resolvedAct.celOffset
+            : resolvedAct.celOffset + Math.max(0, currentFrame - resolvedAct.startFrame),
+          freeze: resolvedAct.freeze,
+        },
+        relActionKeyframes,
+      };
+    }
+
+    if (selectedEntityType === 'tdt') {
+      const tdt = (currentScene.tdtTexts || []).find((t) => t.id === selectedEntityId);
+      if (!tdt) return null;
+      const resolvedPose = resolveInterpolatedKeyframe(
+        tdt.keyframes,
+        currentFrame,
+        undefined,
+        enableInterpolation
+      );
+      const relKeyframes = Object.entries(tdt.keyframes)
+        .map(([k, v]) => [Number(k), v] as const)
+        .filter(([fn]) => fn > currentFrame)
+        .sort(([a], [b]) => a - b)
+        .map(([fn, pos]) => ({ relFrame: fn - currentFrame, pos: { ...pos } }));
+      const resolvedAct = resolveTdtActionAtFrame(tdt, currentFrame);
+      const actMap = tdt.actionKeyframes || { 0: { action: tdt.action || 'At Rest' } };
+      const relActionKeyframes = Object.entries(actMap)
+        .map(([k, v]) => [Number(k), v] as const)
+        .filter(([fn]) => fn > currentFrame)
+        .sort(([a], [b]) => a - b)
+        .map(([fn, val]) => ({ relFrame: fn - currentFrame, val: { ...val } }));
+      return {
+        kind: 'tdt',
+        label: tdt.text,
+        text: tdt.text,
+        tdfCno: tdt.tdfCno,
+        tdts: tdt.tdts,
+        ...(tdt.mtrlCno !== undefined ? { mtrlCno: tdt.mtrlCno } : {}),
+        basePose: { ...resolvedPose, visible: true },
+        relKeyframes,
+        baseAction: {
+          action: resolvedAct.action,
+          celOffset: resolvedAct.freeze
+            ? resolvedAct.celOffset
+            : resolvedAct.celOffset + Math.max(0, currentFrame - resolvedAct.startFrame),
+          freeze: resolvedAct.freeze,
+        },
+        relActionKeyframes,
+      };
+    }
+
+    if (selectedEntityType === 'tbox') {
+      const tb = (currentScene.textBoxes || []).find((x) => x.id === selectedEntityId);
+      if (!tb) return null;
+      const { id: _dropId, ...restBox } = tb;
+      const span =
+        currentFrame >= tb.startFrame && currentFrame <= tb.endFrame
+          ? Math.max(0, tb.endFrame - currentFrame)
+          : Math.max(0, tb.endFrame - tb.startFrame);
+      return {
+        kind: 'tbox',
+        label: tb.text.slice(0, 16) || '2D Words',
+        box: {
+          ...restBox,
+          ...(restBox.runs ? { runs: restBox.runs.map((r) => ({ ...r })) } : {}),
+        },
+        span,
+      };
+    }
+
+    return null;
+  };
+
+  const handleCopyEntity = () => {
+    const snap = snapshotSelectedEntity();
+    if (!snap) return;
+    setClipboardEntity(snap);
+    void sound3DMM.playUiWav('PSELECT.WAV');
+    setStatusMessage(`Copied "${snap.label}" at Frame ${currentFrame}.`);
+  };
+
+  const handleCutEntity = () => {
+    if (!currentScene || !selectedEntityId || !selectedEntityType) return;
+    const snap = snapshotSelectedEntity();
+    if (!snap) return;
+    setClipboardEntity(snap);
+    void sound3DMM.playUiWav('REMACTR.WAV');
+
+    if (selectedEntityType === 'tbox') {
+      const tb = (currentScene.textBoxes || []).find((x) => x.id === selectedEntityId);
+      if (!tb) return;
+      const updated = [...movie.scenes];
+      if (currentFrame <= tb.startFrame || currentFrame > tb.endFrame) {
+        updated[currentSceneIndex] = {
+          ...currentScene,
+          textBoxes: (currentScene.textBoxes || []).filter((x) => x.id !== tb.id),
+        };
+        setSelectedEntityId(null);
+        setSelectedEntityType(null);
+      } else {
+        updated[currentSceneIndex] = {
+          ...currentScene,
+          textBoxes: (currentScene.textBoxes || []).map((x) =>
+            x.id === tb.id ? { ...x, endFrame: currentFrame - 1 } : x
+          ),
+        };
+      }
+      setMovie({ ...movie, scenes: updated });
+      setStatusMessage(`Cut 2D Words "${snap.label}" — hidden starting at Frame ${currentFrame}.`);
+      return;
+    }
+
+    const cutTrack = (kfs: Record<number, KeyframePosition>) => {
+      const hasVisibleBefore = Object.entries(kfs).some(
+        ([k, v]) => Number(k) < currentFrame && v.visible !== false
+      );
+      if (!hasVisibleBefore) return null;
+      const curPose = resolveInterpolatedKeyframe(kfs, currentFrame, undefined, enableInterpolation);
+      const next: Record<number, KeyframePosition> = {};
+      for (const [kStr, v] of Object.entries(kfs)) {
+        const fn = Number(kStr);
+        if (fn < currentFrame) next[fn] = v;
+      }
+      next[currentFrame] = { ...curPose, visible: false };
+      return next;
+    };
+
+    const pruneActionsAfterCut = <T,>(map: Record<number, T> | undefined) => {
+      if (!map) return undefined;
+      const out: Record<number, T> = {};
+      for (const [kStr, v] of Object.entries(map)) {
+        const fn = Number(kStr);
+        if (fn <= currentFrame) out[fn] = v;
+      }
+      return out;
+    };
+
+    const updated = [...movie.scenes];
+    if (selectedEntityType === 'actor') {
+      const target = currentScene.actors.find((a) => a.id === selectedEntityId);
+      if (!target) return;
+      const nextKfs = cutTrack(target.keyframes);
+      updated[currentSceneIndex] = {
+        ...currentScene,
+        actors:
+          nextKfs === null
+            ? currentScene.actors.filter((a) => a.id !== target.id)
+            : currentScene.actors.map((a) =>
+                a.id === target.id
+                  ? { ...a, keyframes: nextKfs, actionKeyframes: pruneActionsAfterCut(a.actionKeyframes) }
+                  : a
+              ),
+      };
+      if (nextKfs === null) {
+        setSelectedEntityId(null);
+        setSelectedEntityType(null);
+      }
+    } else if (selectedEntityType === 'prop') {
+      const target = currentScene.props.find((p) => p.id === selectedEntityId);
+      if (!target) return;
+      const nextKfs = cutTrack(target.keyframes);
+      updated[currentSceneIndex] = {
+        ...currentScene,
+        props:
+          nextKfs === null
+            ? currentScene.props.filter((p) => p.id !== target.id)
+            : currentScene.props.map((p) =>
+                p.id === target.id
+                  ? { ...p, keyframes: nextKfs, actionKeyframes: pruneActionsAfterCut(p.actionKeyframes) }
+                  : p
+              ),
+      };
+      if (nextKfs === null) {
+        setSelectedEntityId(null);
+        setSelectedEntityType(null);
+      }
+    } else if (selectedEntityType === 'tdt') {
+      const target = (currentScene.tdtTexts || []).find((t) => t.id === selectedEntityId);
+      if (!target) return;
+      const nextKfs = cutTrack(target.keyframes);
+      updated[currentSceneIndex] = {
+        ...currentScene,
+        tdtTexts:
+          nextKfs === null
+            ? (currentScene.tdtTexts || []).filter((t) => t.id !== target.id)
+            : (currentScene.tdtTexts || []).map((t) =>
+                t.id === target.id
+                  ? { ...t, keyframes: nextKfs, actionKeyframes: pruneActionsAfterCut(t.actionKeyframes) }
+                  : t
+              ),
+      };
+      if (nextKfs === null) {
+        setSelectedEntityId(null);
+        setSelectedEntityType(null);
+      }
+    }
+    setIsRecordingMovement(false);
+    setMovie({ ...movie, scenes: updated });
+    setStatusMessage(`Cut "${snap.label}" — disappears at Frame ${currentFrame}.`);
+  };
+
+  const handlePasteEntity = () => {
+    if (!currentScene || !clipboardEntity) return;
+    const pasteFrame = currentFrame;
+    const updated = [...movie.scenes];
+
+    if (clipboardEntity.kind === 'tbox') {
+      const newBox: ScreenTextBox = {
+        ...clipboardEntity.box,
+        ...(clipboardEntity.box.runs ? { runs: clipboardEntity.box.runs.map((r) => ({ ...r })) } : {}),
+        id: 'tbox_' + Math.random().toString(36).substring(2, 9),
+        startFrame: pasteFrame,
+        endFrame: pasteFrame + clipboardEntity.span,
+      };
+      updated[currentSceneIndex] = {
+        ...currentScene,
+        textBoxes: [...(currentScene.textBoxes || []), newBox],
+        totalFrames: Math.max(currentScene.totalFrames, newBox.endFrame),
+      };
+      setMovie({ ...movie, scenes: updated });
+      setSelectedEntityId(newBox.id);
+      setSelectedEntityType('tbox');
+      void sound3DMM.playUiWav('ADDFRAME.WAV');
+      setStatusMessage(
+        `Pasted 2D Words "${clipboardEntity.label}" (f${newBox.startFrame}–f${newBox.endFrame}).`
+      );
+      return;
+    }
+
+    const buildPastedKeyframes = (
+      basePose: KeyframePosition,
+      relKeyframes: Array<{ relFrame: number; pos: KeyframePosition }>
+    ) => {
+      const kfs: Record<number, KeyframePosition> = {};
+      if (pasteFrame > 0) {
+        kfs[0] = { ...basePose, visible: false };
+      }
+      kfs[pasteFrame] = { ...basePose, visible: true };
+      let maxFrame = pasteFrame;
+      for (const rk of relKeyframes) {
+        const destF = pasteFrame + rk.relFrame;
+        kfs[destF] = { ...rk.pos };
+        if (destF > maxFrame) maxFrame = destF;
+      }
+      return { kfs, maxFrame };
+    };
+
+    const { kfs, maxFrame } = buildPastedKeyframes(
+      clipboardEntity.basePose,
+      clipboardEntity.relKeyframes
+    );
+
+    if (clipboardEntity.kind === 'actor') {
+      const actKfs: ActorEntity['actionKeyframes'] = {
+        [pasteFrame]: { ...clipboardEntity.baseAction },
+      };
+      for (const ra of clipboardEntity.relActionKeyframes) {
+        actKfs[pasteFrame + ra.relFrame] = { ...ra.val };
+      }
+      const pastedActor: ActorEntity = {
+        id: 'actor_' + Math.random().toString(36).substring(2, 9),
+        tmplCno: clipboardEntity.tmplCno,
+        name: clipboardEntity.name,
+        anid: clipboardEntity.baseAction.anid,
+        actionName: clipboardEntity.baseAction.actionName,
+        ...(clipboardEntity.costumeCmids ? { costumeCmids: [...clipboardEntity.costumeCmids] } : {}),
+        actionKeyframes: actKfs,
+        keyframes: kfs,
+      };
+      updated[currentSceneIndex] = {
+        ...currentScene,
+        actors: [...currentScene.actors, pastedActor],
+        totalFrames: Math.max(currentScene.totalFrames, maxFrame),
+      };
+      setMovie({ ...movie, scenes: updated });
+      setSelectedEntityId(pastedActor.id);
+      setSelectedEntityType('actor');
+      void sound3DMM.playUiWav('ADDFRAME.WAV');
+      setStatusMessage(`Pasted actor "${pastedActor.name}" at Frame ${pasteFrame}.`);
+      return;
+    }
+
+    if (clipboardEntity.kind === 'prop') {
+      const actKfs: PropEntity['actionKeyframes'] = {
+        [pasteFrame]: { ...clipboardEntity.baseAction },
+      };
+      for (const ra of clipboardEntity.relActionKeyframes) {
+        actKfs[pasteFrame + ra.relFrame] = { ...ra.val };
+      }
+      const pastedProp: PropEntity = {
+        id: 'prop_' + Math.random().toString(36).substring(2, 9),
+        tmplCno: clipboardEntity.tmplCno,
+        name: clipboardEntity.name,
+        action: clipboardEntity.baseAction.action,
+        ...(clipboardEntity.baseAction.anid !== undefined ? { anid: clipboardEntity.baseAction.anid } : {}),
+        ...(clipboardEntity.costumeCmids ? { costumeCmids: [...clipboardEntity.costumeCmids] } : {}),
+        actionKeyframes: actKfs,
+        keyframes: kfs,
+      };
+      updated[currentSceneIndex] = {
+        ...currentScene,
+        props: [...currentScene.props, pastedProp],
+        totalFrames: Math.max(currentScene.totalFrames, maxFrame),
+      };
+      setMovie({ ...movie, scenes: updated });
+      setSelectedEntityId(pastedProp.id);
+      setSelectedEntityType('prop');
+      void sound3DMM.playUiWav('ADDFRAME.WAV');
+      setStatusMessage(`Pasted prop "${pastedProp.name}" at Frame ${pasteFrame}.`);
+      return;
+    }
+
+    const tdtActKfs: TdtTextEntity['actionKeyframes'] = {
+      [pasteFrame]: { ...clipboardEntity.baseAction },
+    };
+    for (const ra of clipboardEntity.relActionKeyframes) {
+      tdtActKfs[pasteFrame + ra.relFrame] = { ...ra.val };
+    }
+    const pastedTdt: TdtTextEntity = {
+      id: 'tdt_' + Math.random().toString(36).substring(2, 9),
+      text: clipboardEntity.text,
+      tdfCno: clipboardEntity.tdfCno,
+      tdts: clipboardEntity.tdts,
+      ...(clipboardEntity.mtrlCno !== undefined ? { mtrlCno: clipboardEntity.mtrlCno } : {}),
+      action: clipboardEntity.baseAction.action,
+      actionKeyframes: tdtActKfs,
+      keyframes: kfs,
+    };
+    updated[currentSceneIndex] = {
+      ...currentScene,
+      tdtTexts: [...(currentScene.tdtTexts || []), pastedTdt],
+      totalFrames: Math.max(currentScene.totalFrames, maxFrame),
+    };
+    setMovie({ ...movie, scenes: updated });
+    setSelectedEntityId(pastedTdt.id);
+    setSelectedEntityType('tdt');
+    void sound3DMM.playUiWav('ADDFRAME.WAV');
+    setStatusMessage(`Pasted 3D Word "${pastedTdt.text}" at Frame ${pasteFrame}.`);
+  };
+
+  const clipboardHandlersRef = useRef({
+    cut: handleCutEntity,
+    copy: handleCopyEntity,
+    paste: handlePasteEntity,
+  });
+  clipboardHandlersRef.current = {
+    cut: handleCutEntity,
+    copy: handleCopyEntity,
+    paste: handlePasteEntity,
+  };
+
+  useEffect(() => {
+    const onClipboardKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (isAudioModalOpen || showSettingsModal || showSamplesModal || showAiModal) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'x') {
+        e.preventDefault();
+        clipboardHandlersRef.current.cut();
+      } else if (key === 'c') {
+        e.preventDefault();
+        clipboardHandlersRef.current.copy();
+      } else if (key === 'v') {
+        e.preventDefault();
+        clipboardHandlersRef.current.paste();
+      }
+    };
+    window.addEventListener('keydown', onClipboardKeyDown);
+    return () => window.removeEventListener('keydown', onClipboardKeyDown);
+  }, [isAudioModalOpen, showSettingsModal, showSamplesModal, showAiModal]);
+
+  const handleAddProjectAudioItems = (items: ProjectAudioItem[]) => {
+    if (items.length === 0) return;
+    setProjectAudioLibrary((prev) => {
+      const sigOf = (it: ProjectAudioItem) => {
+        const p = it.midiData || it.audioData || '';
+        return `${it.category}::${it.name.trim().toLowerCase()}::${p.length}:${p.slice(0, 48)}`;
+      };
+      const seen = new Set(prev.map(sigOf));
+      const next = [...prev];
+      for (const item of items) {
+        const sig = sigOf(item);
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  };
+
   const handleAddAudioCue = (cue: ImportedAudioCue) => {
     if (!currentScene) return;
     const nextCat = inferCueCategory(cue);
@@ -1723,7 +2273,7 @@ export default function App() {
     isWatchedMovieActiveRef.current = true;
     const nextMovie = { ...movie, scenes: updated };
     setMovie(nextMovie);
-    saveWatchedMovieToStorage(nextMovie);
+    saveWatchedMovieToStorage(nextMovie, projectAudioLibraryRef.current);
     setStatusMessage(`Added "${cue.filename}" at Frame ${cue.frame}.`);
   };
 
@@ -1811,7 +2361,10 @@ export default function App() {
       setIsPlaying(false);
       void sound3DMM.playUiWav('FNEW.WAV');
       isWatchedMovieActiveRef.current = true;
-      saveWatchedMovieToStorage(loaded);
+      setProjectAudioLibrary([]);
+      saveWatchedMovieToStorage(loaded, []);
+      setAiAttachedAudio([]);
+      setAiAudioError(null);
       setMovie(loaded);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -1875,7 +2428,10 @@ export default function App() {
       setIsPlaying(false);
       void sound3DMM.playUiWav('FNEW.WAV');
       isWatchedMovieActiveRef.current = true;
-      saveWatchedMovieToStorage(loaded);
+      setProjectAudioLibrary([]);
+      saveWatchedMovieToStorage(loaded, []);
+      setAiAttachedAudio([]);
+      setAiAudioError(null);
       setMovie(loaded);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -1918,13 +2474,26 @@ export default function App() {
 
   useEffect(() => {
     if (showAiModal) {
-      setAiSavedAudioList(loadCustomSoundsFromStorage());
       setAiAudioError(null);
     }
   }, [showAiModal]);
 
   const aiQuickPickAudio = React.useMemo(() => {
     const byKey = new Map<string, UserAiAudioInput & { id: string }>();
+    for (const item of projectAudioLibrary) {
+      if (!item.audioData && !item.midiData) continue;
+      const key = `${item.category}::${item.name.trim().toLowerCase()}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          id: item.id,
+          name: item.name,
+          category: item.category,
+          audioData: item.audioData || '',
+          ...(item.midiData ? { midiData: item.midiData } : {}),
+          isMidi: Boolean(item.isMidi || item.midiData),
+        });
+      }
+    }
     for (const sc of movie.scenes) {
       for (const cue of sc.audios) {
         if (!isCustomAudioCue(cue)) continue;
@@ -1946,21 +2515,8 @@ export default function App() {
         }
       }
     }
-    for (const item of aiSavedAudioList) {
-      const key = `${item.category}::${item.name.trim().toLowerCase()}`;
-      if (!byKey.has(key)) {
-        byKey.set(key, {
-          id: item.id,
-          name: item.name,
-          category: item.category,
-          audioData: item.audioData,
-          ...(item.midiData ? { midiData: item.midiData } : {}),
-          isMidi: Boolean(item.isMidi || item.midiData),
-        });
-      }
-    }
     return Array.from(byKey.values());
-  }, [movie, aiSavedAudioList]);
+  }, [movie, projectAudioLibrary]);
 
   const handleAiAudioFilesUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -1987,19 +2543,6 @@ export default function App() {
             isMidi: imported.isMidi,
           };
           added.push(entry);
-          setAiSavedAudioList(
-            upsertCustomSoundInStorage({
-              id,
-              frame: 0,
-              filename: imported.name,
-              audioData: imported.audioData,
-              ...(imported.midiData ? { midiData: imported.midiData } : {}),
-              isMidi: imported.isMidi,
-              category: imported.category,
-              isCustomAudio: true,
-              loop: imported.category === 'music',
-            })
-          );
         } catch (err: unknown) {
           errors.push(
             err instanceof Error ? err.message : `Cannot import "${file.name}".`
@@ -2092,7 +2635,8 @@ export default function App() {
       clearTransition();
       setIsPlaying(false);
       isWatchedMovieActiveRef.current = true;
-      saveWatchedMovieToStorage(generated);
+      setProjectAudioLibrary([]);
+      saveWatchedMovieToStorage(generated, []);
       setMovie(generated);
       setCurrentSceneIndex(0);
       setCurrentFrame(0);
@@ -2118,6 +2662,8 @@ export default function App() {
           : null
       );
       setIsRecordingMovement(false);
+      setAiAttachedAudio([]);
+      setAiAudioError(null);
       setShowPlotBanner(Boolean(generated.plot));
       setShowAiModal(false);
       setMobileTab('stage');
@@ -2282,7 +2828,7 @@ export default function App() {
             }}
             title="Rendering, Audio & Playback Settings"
             className={`studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 ${
-              enableInterpolation || enableShading || clearAudio
+              enableInterpolation || renderMode !== 'noShading' || clearAudio
                 ? 'text-amber-300 border-amber-400'
                 : 'text-purple-100'
             }`}
@@ -2403,7 +2949,7 @@ export default function App() {
                 renderFrame={renderFrame}
                 isPlaying={isPlaying}
                 enableInterpolation={enableInterpolation}
-                enableShading={enableShading}
+                renderMode={renderMode}
                 livePlayheadRef={playheadRef}
                 selectedEntityId={selectedEntityId}
                 onSelectEntity={(id, type) => {
@@ -2491,6 +3037,11 @@ export default function App() {
                 onToggleRecordingMovement={handleToggleRecordingMovement}
                 onClearKeyframes={handleClearKeyframes}
                 onDeleteEntity={handleDeleteEntity}
+                onCutEntity={handleCutEntity}
+                onCopyEntity={handleCopyEntity}
+                onPasteEntity={handlePasteEntity}
+                canPasteEntity={Boolean(clipboardEntity)}
+                clipboardLabel={clipboardEntity?.label ?? null}
               />
             </div>
           </div>
@@ -2747,7 +3298,7 @@ export default function App() {
               {aiQuickPickAudio.length > 0 && (
                 <div className="flex flex-col gap-1 pt-1 border-t border-purple-800/60">
                   <span className="text-[10px] text-purple-300">
-                    Click to attach Saved / Movie MIDIs, Sounds &amp; Voices:
+                    Click to attach Current Movie MIDIs, Sounds &amp; Voices:
                   </span>
                   <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
                     {aiQuickPickAudio.map((item) => {
@@ -2831,24 +3382,36 @@ export default function App() {
               </button>
             </div>
 
-            <label className="studio-well p-2.5 flex items-start justify-between gap-3 cursor-pointer">
-              <div className="flex flex-col gap-0.5">
-                <span className="font-bold text-amber-200 text-xs">Smooth Shading &amp; Shadows</span>
-                <span className="text-[11px] text-purple-200 leading-snug">
-                  When OFF (default — No Shading Mode), textured objects have no shading (unlit) and untextured objects use classic flat shading, with shadows OFF. Turn ON for smooth shading &amp; shadows.
-                </span>
+            <div className="studio-well p-2.5 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="render-mode-select" className="font-bold text-amber-200 text-xs shrink-0">
+                  Rendering Engine
+                </label>
+                <select
+                  id="render-mode-select"
+                  value={renderMode}
+                  onChange={(e) => {
+                    const next = e.target.value as RenderMode;
+                    setRenderMode(next);
+                    const label =
+                      next === 'brender'
+                        ? 'Original Blazing Renderer Engine (From the original repository)'
+                        : next === 'shaded'
+                          ? 'Shaded'
+                          : 'No Shading';
+                    setStatusMessage(`Settings: Rendering set to ${label}.`);
+                  }}
+                  className="studio-panel px-2 py-1 text-xs text-white focus:outline-none cursor-pointer max-w-[260px] min-w-0"
+                >
+                  <option value="noShading">No Shading</option>
+                  <option value="shaded">Shaded</option>
+                  <option value="brender">Original Blazing Renderer Engine (From the original repository)</option>
+                </select>
               </div>
-              <input
-                type="checkbox"
-                checked={enableShading}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setEnableShading(next);
-                  setStatusMessage(`Settings: ${next ? 'Smooth Shading & Shadows ON' : 'No Shading Mode (unlit textures, flat untextured, shadows OFF)'}.`);
-                }}
-                className="mt-1 w-4 h-4 accent-amber-400 shrink-0 cursor-pointer"
-              />
-            </label>
+              <span className="text-[11px] text-purple-200 leading-snug">
+                Default is <strong className="text-amber-200">No Shading</strong> (unlit textures, flat untextured objects, shadows OFF). Choose <strong className="text-amber-200">Shaded</strong> for smooth lighting &amp; shadows, or <strong className="text-amber-200">Original Blazing Renderer Engine (From the original repository)</strong> for 544×306 256-color palette &amp; 4×4 Bayer dithering.
+              </span>
+            </div>
 
             <label className="studio-well p-2.5 flex items-start justify-between gap-3 cursor-pointer">
               <div className="flex flex-col gap-0.5">
@@ -2900,11 +3463,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setEnableShading(false);
+                  setRenderMode('noShading');
                   setEnableInterpolation(false);
                   setClearAudio(false);
                   sound3DMM.setClearAudio(false);
-                  setStatusMessage('Reset settings to defaults: All OFF.');
+                  setStatusMessage('Reset settings to defaults: No Shading, All Switches OFF.');
                 }}
                 className="studio-btn px-2.5 py-1 text-[11px] text-purple-200"
               >
@@ -2928,6 +3491,8 @@ export default function App() {
           isOpen={isAudioModalOpen}
           movie={movie}
           clearAudio={clearAudio}
+          projectAudioLibrary={projectAudioLibrary}
+          onAddProjectAudioItems={handleAddProjectAudioItems}
           onClose={() => setIsAudioModalOpen(false)}
           onAddAudioCue={handleAddAudioCue}
         />

@@ -1,15 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ImportedAudioCue, Movie } from '../types/movie';
 import { CatalogSoundItem, importAudioOrMidiFile, sound3DMM } from '../services/soundLibrary';
-import {
-  inferCueCategory,
-  isCustomAudioCue,
-  loadCustomSoundsFromStorage,
-  removeCustomSoundFromStorage,
-  StoredCustomSound,
-  upsertCustomSoundInStorage,
-} from '../services/watchedMovieStorage';
-import { Mic, Music, Play, RotateCcw, Square, Trash2, Upload, Volume2 } from 'lucide-react';
+import { extractAudioLibraryFrom3mmBuffer } from '../services/movie3mmParser';
+import { inferCueCategory, isCustomAudioCue, ProjectAudioItem } from '../services/watchedMovieStorage';
+import { Film, Mic, Music, Play, RotateCcw, Square, Upload, Volume2 } from 'lucide-react';
 import { assetUrl } from '../utils/assetUrl';
 
 interface AudioImportModalProps {
@@ -19,18 +13,19 @@ interface AudioImportModalProps {
   onClose: () => void;
   onAddAudioCue: (cue: ImportedAudioCue) => void;
   clearAudio?: boolean;
+  projectAudioLibrary?: ProjectAudioItem[];
+  onAddProjectAudioItems?: (items: ProjectAudioItem[]) => void;
 }
 
 interface SectionCustomSound {
   key: string;
-  storedId?: string;
   name: string;
   category: 'sfx' | 'speech' | 'music';
   audioData: string;
   midiData?: string;
   isMidi?: boolean;
   waitForFinish?: boolean;
-  fromCurrentMovie: boolean;
+  badgeLabel?: string;
 }
 
 const MAX_RECORD_SECONDS = 30;
@@ -42,13 +37,15 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   onClose,
   onAddAudioCue,
   clearAudio = false,
+  projectAudioLibrary = [],
+  onAddProjectAudioItems,
 }) => {
   const [tab, setTab] = useState<'sfx' | 'speech' | 'music' | 'record' | 'custom'>('sfx');
   const [catalog, setCatalog] = useState<CatalogSoundItem[]>([]);
-  const [savedCustomSounds, setSavedCustomSounds] = useState<StoredCustomSound[]>([]);
   const [search, setSearch] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [extract3mmNotice, setExtract3mmNotice] = useState<string | null>(null);
 
   // Import custom audio category selector ('speech' | 'sfx' | 'music')
   const [importCategory, setImportCategory] = useState<'speech' | 'sfx' | 'music'>('sfx');
@@ -109,9 +106,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       cleanupRecordingResources(true);
+      setExtract3mmNotice(null);
       return;
     }
-    setSavedCustomSounds(loadCustomSoundsFromStorage());
     sound3DMM
       .loadSoundCatalog()
       .then((items) => setCatalog(items))
@@ -127,7 +124,25 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     const makeKey = (cat: 'sfx' | 'speech' | 'music', name: string, data: string) =>
       `${cat}::${name.trim().toLowerCase()}::${data.length}:${data.slice(0, 48)}`;
 
-    // 1. Custom sounds currently inside the active movie (excluding AI-generated/web-surfed sounds)
+    // 1. Project-scoped audio library (extracted from user-picked .3MM files / uploads in this project only)
+    for (const item of projectAudioLibrary) {
+      const payload = item.midiData || item.audioData || '';
+      if (!payload) continue;
+      const sig = makeKey(item.category, item.name, payload);
+      if (!byKey.has(sig)) {
+        byKey.set(sig, {
+          key: `lib_${item.id}`,
+          name: item.name,
+          category: item.category,
+          audioData: item.audioData || '',
+          ...(item.midiData ? { midiData: item.midiData } : {}),
+          isMidi: Boolean(item.isMidi || item.midiData),
+          badgeLabel: item.sourceLabel || 'Project',
+        });
+      }
+    }
+
+    // 2. Custom sounds currently inside the active movie only (never persisted across different projects)
     for (const sc of movie.scenes) {
       for (const cue of sc.audios) {
         if (!isCustomAudioCue(cue)) continue;
@@ -147,35 +162,14 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
             midiData: payloadMidi,
             isMidi: Boolean(cue.isMidi || payloadMidi),
             waitForFinish: cue.waitForFinish,
-            fromCurrentMovie: true,
+            badgeLabel: 'Movie',
           });
         }
       }
     }
 
-    // 2. Saved custom sounds persisted in localStorage
-    for (const item of savedCustomSounds) {
-      const sig = makeKey(item.category, item.name, item.midiData || item.audioData);
-      const existing = byKey.get(sig);
-      if (existing) {
-        existing.storedId = item.id;
-      } else {
-        byKey.set(sig, {
-          key: `st_${item.id}`,
-          storedId: item.id,
-          name: item.name,
-          category: item.category,
-          audioData: item.audioData,
-          midiData: item.midiData,
-          isMidi: Boolean(item.isMidi || item.midiData),
-          waitForFinish: item.waitForFinish,
-          fromCurrentMovie: false,
-        });
-      }
-    }
-
     return Array.from(byKey.values());
-  }, [movie, savedCustomSounds]);
+  }, [movie, projectAudioLibrary]);
 
   if (!isOpen) return null;
 
@@ -205,6 +199,27 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     setIsProcessing(true);
     setErrorMsg(null);
     try {
+      if (
+        item.isStopper ||
+        item.msndCno === 12707 ||
+        item.msndCno === 16385 ||
+        item.msndCno === 20479
+      ) {
+        onAddAudioCue({
+          id: 'snd_' + Math.random().toString(36).substring(2, 9),
+          frame: currentFrame,
+          filename: item.name,
+          audioData: '',
+          isMidi: item.category === 'music',
+          isStopper: true,
+          category: item.category,
+          loop: false,
+          msndCno: item.msndCno,
+        });
+        void sound3DMM.previewCatalogItem(item);
+        onClose();
+        return;
+      }
       const extracted = await sound3DMM.extractSoundItemCueData(item);
       const isCustom = Boolean(
         item.sampleFile || item.midiFileUrl || extracted?.isCustomAudio || extracted?.wasUpgradedToClear
@@ -251,16 +266,9 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
       loop: item.category === 'music',
       ...(item.waitForFinish ? { waitForFinish: true } : {}),
     };
-    if (item.storedId) {
-      setSavedCustomSounds(upsertCustomSoundInStorage(newCue));
-    }
     onAddAudioCue(newCue);
     void handlePreviewCustomSound(item);
     onClose();
-  };
-
-  const handleDeleteSavedCustomSound = (storedId: string) => {
-    setSavedCustomSounds(removeCustomSoundFromStorage(storedId));
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -268,6 +276,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
     if (!file) return;
     setIsProcessing(true);
     setErrorMsg(null);
+    setExtract3mmNotice(null);
     try {
       const imported = await importAudioOrMidiFile(file, importCategory, 45.0);
       const cue: ImportedAudioCue = {
@@ -281,7 +290,17 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
         isCustomAudio: true,
         ...(imported.category === 'music' ? { loop: true } : {}),
       };
-      setSavedCustomSounds(upsertCustomSoundInStorage(cue));
+      onAddProjectAudioItems?.([
+        {
+          id: 'lib_' + Math.random().toString(36).substring(2, 9),
+          name: imported.name,
+          category: imported.category,
+          audioData: imported.audioData,
+          ...(imported.midiData ? { midiData: imported.midiData } : {}),
+          isMidi: imported.isMidi,
+          sourceLabel: 'Imported',
+        },
+      ]);
       onAddAudioCue(cue);
       if (imported.isMidi && imported.midiData) {
         void sound3DMM.playMidiDataUrl(imported.midiData, false);
@@ -297,6 +316,52 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
       );
     } finally {
       e.target.value = '';
+      setIsProcessing(false);
+    }
+  };
+
+  const handleExtract3mmAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.3mm')) {
+      setErrorMsg('Please select a binary .3MM movie file to extract MIDIs, voices, and sounds.');
+      return;
+    }
+    setIsProcessing(true);
+    setErrorMsg(null);
+    setExtract3mmNotice(null);
+    try {
+      const ab = await file.arrayBuffer();
+      const extracted = await extractAudioLibraryFrom3mmBuffer(ab, file.name);
+      if (extracted.length === 0) {
+        setExtract3mmNotice(`No MIDIs, voices, or sound effects were found inside "${file.name}".`);
+        return;
+      }
+      onAddProjectAudioItems?.(extracted);
+      const sfxN = extracted.filter((x) => x.category === 'sfx').length;
+      const voiceN = extracted.filter((x) => x.category === 'speech').length;
+      const musicN = extracted.filter((x) => x.category === 'music').length;
+      setExtract3mmNotice(
+        `Added from "${file.name}" into this project's library: ${sfxN} SFX, ${voiceN} Voices, ${musicN} MIDIs/Music (stays until New or loading another movie).`
+      );
+      if (tab === 'custom' || tab === 'record') {
+        if (sfxN > 0) setTab('sfx');
+        else if (voiceN > 0) setTab('speech');
+        else if (musicN > 0) setTab('music');
+      } else if (
+        (tab === 'sfx' && sfxN === 0) ||
+        (tab === 'speech' && voiceN === 0) ||
+        (tab === 'music' && musicN === 0)
+      ) {
+        if (sfxN > 0) setTab('sfx');
+        else if (voiceN > 0) setTab('speech');
+        else if (musicN > 0) setTab('music');
+      }
+      void sound3DMM.playUiWav('FNEW.WAV');
+    } catch {
+      setErrorMsg(`Could not extract audio from "${file.name}".`);
+    } finally {
       setIsProcessing(false);
     }
   };
@@ -430,6 +495,16 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
   const handleAddRecordedVoice = () => {
     if (!recordedDataUrl) return;
     const cleanName = voiceName.trim() || `Voice @ f${currentFrame}`;
+    onAddProjectAudioItems?.([
+      {
+        id: 'lib_' + Math.random().toString(36).substring(2, 9),
+        name: cleanName,
+        category: 'speech',
+        audioData: recordedDataUrl,
+        isMidi: false,
+        sourceLabel: 'Recorded',
+      },
+    ]);
     const cue: ImportedAudioCue = {
       id: 'snd_' + Math.random().toString(36).substring(2, 9),
       frame: currentFrame,
@@ -439,7 +514,6 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
       isCustomAudio: true,
       waitForFinish: recordWaitForFinish,
     };
-    setSavedCustomSounds(upsertCustomSoundInStorage(cue));
     onAddAudioCue(cue);
     sound3DMM.stopAll();
     onClose();
@@ -533,8 +607,8 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
             <div className="flex flex-col gap-3 py-1">
               <div className="studio-well p-2.5 text-purple-200 leading-relaxed">
                 {clearAudio
-                  ? <>Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). Clear Sounds &amp; Voices is ON, so it is saved in clear <strong className="text-emerald-300">44,100 Hz 16-bit PCM WAV</strong> format and packed into <code className="text-amber-300">.3mm</code>!</>
-                  : <>Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). It is formatted to authentic 11,025 Hz Mono 8-bit / Microsoft ADPCM WAV, saved locally for your next visit, and packed into <code className="text-amber-300">.3mm</code>!</>}
+                  ? <>Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). Clear Sounds &amp; Voices is ON, so it is saved in clear <strong className="text-emerald-300">44,100 Hz 16-bit PCM WAV</strong> format and packed into this <code className="text-amber-300">.3mm</code> movie!</>
+                  : <>Record your own voice line with your microphone (up to {MAX_RECORD_SECONDS}s). It is formatted to authentic 11,025 Hz Mono 8-bit / Microsoft ADPCM WAV and packed into this <code className="text-amber-300">.3mm</code> movie!</>}
               </div>
 
               <div className="flex items-center gap-2">
@@ -649,8 +723,8 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
             <div className="flex flex-col gap-3 py-2">
               <div className="studio-well p-2.5 text-purple-200 leading-relaxed">
                 {clearAudio
-                  ? <>Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Clear Sounds &amp; Voices is ON, so audio clips are converted to clear <strong className="text-emerald-300">44,100 Hz 16-bit PCM WAV</strong>, saved locally &amp; placed in your chosen section.</>
-                  : <>Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Audio clips are converted to authentic 11,025 Hz Mono 8-bit PCM and compressed with Microsoft ADPCM matching original 3DMM, then saved locally &amp; placed in your chosen section.</>}
+                  ? <>Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Clear Sounds &amp; Voices is ON, so audio clips are converted to clear <strong className="text-emerald-300">44,100 Hz 16-bit PCM WAV</strong> and added to the current movie.</>
+                  : <>Import voices, sound effects (WAV/MP3/OGG), or MIDI music. Audio clips are converted to authentic 11,025 Hz Mono 8-bit PCM and compressed with Microsoft ADPCM matching original 3DMM, then added to the current movie.</>}
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -708,17 +782,50 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                   className="hidden"
                 />
               </label>
+
+              <label className="studio-btn cursor-pointer p-3 flex flex-col items-center gap-1.5 text-center border-dashed border-2 border-cyan-400">
+                <Film size={20} className="text-cyan-300" />
+                <span className="font-bold text-cyan-200">
+                  {isProcessing
+                    ? 'Scanning .3MM movie for audio...'
+                    : 'Or pick a .3MM Movie File to grab all its MIDIs, Voices & Sounds'}
+                </span>
+                <span className="text-[10px] text-purple-200">
+                  Adds extracted audio to this project&apos;s SFX, Voices &amp; Music library until New or loading another movie.
+                </span>
+                <input
+                  type="file"
+                  accept=".3mm"
+                  disabled={isProcessing}
+                  onChange={(e) => void handleExtract3mmAudio(e)}
+                  className="hidden"
+                />
+              </label>
             </div>
           ) : (
             <>
               <div className="flex flex-wrap gap-1.5 shrink-0">
                 <input
                   type="text"
-                  placeholder="Search movie custom sounds & 3DMM catalog..."
+                  placeholder="Search project library & 3DMM catalog..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   className="studio-well flex-1 min-w-0 px-2.5 py-1.5 text-white text-xs focus:outline-none"
                 />
+                <label
+                  className="studio-btn cursor-pointer px-2.5 py-1 flex items-center gap-1 text-cyan-200 shrink-0 font-bold"
+                  title="Extract MIDIs, voices & sound effects from any .3mm movie into this project's library"
+                >
+                  <Film size={12} />
+                  <span>{isProcessing ? 'Scanning...' : '+ Grab .3MM Audio'}</span>
+                  <input
+                    type="file"
+                    accept=".3mm"
+                    disabled={isProcessing}
+                    onChange={(e) => void handleExtract3mmAudio(e)}
+                    className="hidden"
+                  />
+                </label>
                 {tab === 'music' && (
                   <button
                     onClick={() => sound3DMM.stopMusic()}
@@ -731,11 +838,17 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                 )}
               </div>
 
+              {extract3mmNotice && (
+                <div className="bg-emerald-950/90 border border-emerald-500 text-emerald-200 px-2.5 py-1.5 text-[11px] shrink-0">
+                  {extract3mmNotice}
+                </div>
+              )}
+
               <div className="overflow-y-auto flex-1 min-h-0 max-h-64 flex flex-col gap-1 pr-1">
                 {filteredCustom.length > 0 && (
                   <div className="flex flex-col gap-1 mb-1.5">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300 px-1 pt-0.5">
-                      Custom &amp; Movie {tab === 'sfx' ? 'Sound Effects' : tab === 'speech' ? 'Voices' : 'Music'}
+                      Project Library &amp; Movie {tab === 'sfx' ? 'Sound Effects' : tab === 'speech' ? 'Voices' : 'Music'}
                     </div>
                     {filteredCustom.map((item) => (
                       <div
@@ -750,7 +863,7 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                           )}
                           <span className="truncate font-semibold text-amber-100">{item.name}</span>
                           <span className="text-[10px] px-1 py-0.5 bg-purple-950/90 border border-purple-700 text-purple-200 shrink-0">
-                            {item.fromCurrentMovie ? 'Movie' : 'Saved'}
+                            {item.badgeLabel || 'Movie'}
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -769,15 +882,6 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                           >
                             + Add
                           </button>
-                          {item.storedId && (
-                            <button
-                              onClick={() => handleDeleteSavedCustomSound(item.storedId!)}
-                              className="studio-btn p-1 text-rose-300 hover:text-rose-200"
-                              title="Remove from saved library"
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          )}
                         </div>
                       </div>
                     ))}
@@ -787,24 +891,39 @@ export const AudioImportModal: React.FC<AudioImportModalProps> = ({
                 {filteredCatalog.map((item) => (
                   <div
                     key={item.cno}
-                    className="flex items-center justify-between studio-well px-2.5 py-1.5"
+                    className={`flex items-center justify-between studio-well px-2.5 py-1.5 ${
+                      item.isStopper ? 'border border-rose-500/70' : ''
+                    }`}
                   >
                     <div className="flex items-center gap-2 truncate">
-                      {item.isMidi ? (
+                      {item.isStopper ? (
+                        <Square size={12} fill="currentColor" className="text-rose-400 shrink-0" />
+                      ) : item.isMidi ? (
                         <Music size={13} className="text-emerald-300 shrink-0" />
                       ) : (
                         <Volume2 size={13} className="text-cyan-300 shrink-0" />
                       )}
-                      <span className="truncate font-semibold">{item.name}</span>
+                      <span className={`truncate font-semibold ${item.isStopper ? 'text-rose-200' : ''}`}>
+                        {item.name}
+                      </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         onClick={() => void sound3DMM.previewCatalogItem(item)}
                         className="studio-btn px-2 py-0.5 text-[11px] flex items-center gap-1"
-                        title="Preview"
+                        title={item.isStopper ? 'Test Stopper' : 'Preview'}
                       >
-                        <Play size={10} fill="currentColor" />
-                        <span>Play</span>
+                        {item.isStopper ? (
+                          <>
+                            <Square size={10} fill="currentColor" />
+                            <span>Stop</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play size={10} fill="currentColor" />
+                            <span>Play</span>
+                          </>
+                        )}
                       </button>
                       <button
                         disabled={isProcessing}

@@ -9,6 +9,7 @@ export interface CatalogSoundItem {
   name: string;
   category: 'sfx' | 'music' | 'speech';
   isMidi: boolean;
+  isStopper?: boolean;
   sampleFile?: string;
   midiFileUrl?: string;
   onlineDataUrl?: string;
@@ -466,7 +467,11 @@ class Sound3DMMManager {
   private activeSource: AudioBufferSourceNode | null = null;
   private activeUiSource: AudioBufferSourceNode | null = null;
   private activeSfxSources = new Set<AudioBufferSourceNode>();
+  private activeSfxOnlySources = new Set<AudioBufferSourceNode>();
+  private activeSpeechSources = new Set<AudioBufferSourceNode>();
+  private activeMusicWavSources = new Set<AudioBufferSourceNode>();
   private activeLoopSfxSources = new Set<AudioBufferSourceNode>();
+  private activeHtmlAudios = new Set<{ audio: HTMLAudioElement; category: 'sfx' | 'speech' | 'music' }>();
   private activeBlockingVoices = new Map<string, { startedAt: number; expectedEndAt: number }>();
   private clearAudio = false;
 
@@ -609,6 +614,51 @@ class Sound3DMMManager {
 
   public stopMusic() {
     midiPlayer.stop();
+    this.activeMusicWavSources.forEach((src) => {
+      try {
+        src.stop();
+      } catch {
+        // ignore
+      }
+      this.activeSfxSources.delete(src);
+    });
+    this.activeMusicWavSources.clear();
+    for (const item of Array.from(this.activeHtmlAudios)) {
+      if (item.category === 'music') {
+        try {
+          item.audio.pause();
+          item.audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        this.activeHtmlAudios.delete(item);
+      }
+    }
+  }
+
+  public stopSpeech() {
+    this.activeSpeechSources.forEach((src) => {
+      try {
+        src.stop();
+      } catch {
+        // ignore
+      }
+      this.activeSfxSources.delete(src);
+      this.activeLoopSfxSources.delete(src);
+    });
+    this.activeSpeechSources.clear();
+    this.activeBlockingVoices.clear();
+    for (const item of Array.from(this.activeHtmlAudios)) {
+      if (item.category === 'speech') {
+        try {
+          item.audio.pause();
+          item.audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        this.activeHtmlAudios.delete(item);
+      }
+    }
   }
 
   public stopLoopingSfx() {
@@ -618,21 +668,36 @@ class Sound3DMMManager {
       } catch {
         // ignore
       }
+      this.activeSfxOnlySources.delete(src);
+      this.activeSpeechSources.delete(src);
+      this.activeMusicWavSources.delete(src);
+      this.activeSfxSources.delete(src);
     });
     this.activeLoopSfxSources.clear();
   }
 
   public stopSfx() {
     this.stopLoopingSfx();
-    this.activeSfxSources.forEach((src) => {
+    this.activeSfxOnlySources.forEach((src) => {
       try {
         src.stop();
       } catch {
         // ignore
       }
+      this.activeSfxSources.delete(src);
     });
-    this.activeSfxSources.clear();
-    this.activeBlockingVoices.clear();
+    this.activeSfxOnlySources.clear();
+    for (const item of Array.from(this.activeHtmlAudios)) {
+      if (item.category === 'sfx') {
+        try {
+          item.audio.pause();
+          item.audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        this.activeHtmlAudios.delete(item);
+      }
+    }
     if (this.activeSource) {
       try {
         this.activeSource.stop();
@@ -644,8 +709,17 @@ class Sound3DMMManager {
   }
 
   public stopAll() {
-    midiPlayer.stop();
+    this.stopMusic();
+    this.stopSpeech();
     this.stopSfx();
+    this.activeSfxSources.forEach((src) => {
+      try {
+        src.stop();
+      } catch {
+        // ignore
+      }
+    });
+    this.activeSfxSources.clear();
     this.activeBlockingVoices.clear();
     if (this.activeUiSource) {
       try {
@@ -710,16 +784,28 @@ class Sound3DMMManager {
 
       const readList = async (ctg: string, category: CatalogSoundItem['category']) => {
         for (const meta of soundTh.getChunksByType(ctg)) {
-          if (!meta.name || /sound stopper/i.test(meta.name)) continue;
+          if (!meta.name) continue;
           const raw = await soundTh.readChunk(ctg, meta.cno);
           const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
           const msndCno = dv.getUint32(8, true);
+          const isStopper =
+            msndCno === 12707 ||
+            msndCno === 16385 ||
+            msndCno === 20479 ||
+            /^sound\s*stopper$/i.test(meta.name.trim());
           items.push({
             cno: meta.cno,
             msndCno,
-            name: meta.name,
+            name: isStopper
+              ? category === 'music'
+                ? 'Sound Stopper (Music)'
+                : category === 'speech'
+                  ? 'Sound Stopper (Voice)'
+                  : 'Sound Stopper (SFX)'
+              : meta.name,
             category,
-            isMidi: category === 'music',
+            isMidi: category === 'music' && !isStopper,
+            ...(isStopper ? { isStopper: true } : {}),
           });
         }
       };
@@ -796,6 +882,12 @@ class Sound3DMMManager {
   }
 
   public async previewCatalogItem(item: CatalogSoundItem) {
+    if (item.isStopper || item.msndCno === 20479 || item.msndCno === 16385 || item.msndCno === 12707) {
+      if (item.msndCno === 20479 || item.category === 'music') this.stopMusic();
+      else if (item.msndCno === 16385 || item.category === 'speech') this.stopSpeech();
+      else this.stopSfx();
+      return;
+    }
     if (item.midiFileUrl) {
       await this.playMidiFileUrl(assetUrl(item.midiFileUrl), false);
       return;
@@ -806,7 +898,7 @@ class Sound3DMMManager {
         const ctx = await this.ensureReadyCtx();
         midiPlayer.playMidsBytes(base64ToBytes(ex.midiData), { loop: false, audioCtx: ctx, forceRestart: true });
       } else if (ex?.audioData) {
-        await this.playBase64Audio(`sample_${item.cno}`, ex.audioData, false);
+        await this.playBase64Audio(`sample_${item.cno}`, ex.audioData, false, false, false, item.category);
       }
       return;
     }
@@ -939,6 +1031,10 @@ class Sound3DMMManager {
         this.stopMusic();
         return;
       }
+      if (msndCno === 16385) {
+        this.stopSpeech();
+        return;
+      }
       if (msndCno === 12707) {
         this.stopSfx();
         return;
@@ -962,15 +1058,35 @@ class Sound3DMMManager {
       }
       const buf = await bufPromise;
       if (buf) {
+        let cat: 'sfx' | 'speech' | 'music' = 'sfx';
+        try {
+          const snds = await getArchive(assetUrl('3dmm/3dmovie/SNDS.3CN'), false);
+          const msndMeta = snds.getChunkMeta('MSND', msndCno);
+          if (msndMeta) {
+            const rawHdr = await snds.readChunk('MSND', msndMeta.cno);
+            if (rawHdr.length >= 8) {
+              const sty = new DataView(rawHdr.buffer, rawHdr.byteOffset, rawHdr.byteLength).getInt32(4, true);
+              cat = sty === 4 ? 'music' : sty === 2 ? 'sfx' : 'speech';
+            }
+          }
+        } catch {
+          // keep default 'sfx'
+        }
         if (loop) this.stopLoopingSfx();
         const src = ctx.createBufferSource();
         src.buffer = buf;
         src.loop = Boolean(loop);
         this.connectSourceWithClarity(ctx, src, buf.sampleRate);
         this.activeSfxSources.add(src);
+        if (cat === 'speech') this.activeSpeechSources.add(src);
+        else if (cat === 'music') this.activeMusicWavSources.add(src);
+        else this.activeSfxOnlySources.add(src);
         if (loop) this.activeLoopSfxSources.add(src);
         src.onended = () => {
           this.activeSfxSources.delete(src);
+          this.activeSpeechSources.delete(src);
+          this.activeMusicWavSources.delete(src);
+          this.activeSfxOnlySources.delete(src);
           this.activeLoopSfxSources.delete(src);
         };
         src.start();
@@ -989,9 +1105,22 @@ class Sound3DMMManager {
   }
 
   public async playCue(cue: ImportedAudioCue) {
-    if (cue.isStopper || cue.msndCno === 20479 || cue.msndCno === 12707) {
-      if (cue.msndCno === 20479 || cue.isMidi) this.stopMusic();
-      else this.stopSfx();
+    const isStopperCue =
+      cue.isStopper ||
+      cue.msndCno === 20479 ||
+      cue.msndCno === 12707 ||
+      cue.msndCno === 16385 ||
+      /sound\s*stopper/i.test(cue.filename || '');
+    if (isStopperCue) {
+      if (cue.msndCno === 20479 || cue.category === 'music' || cue.isMidi) {
+        this.stopMusic();
+      } else if (cue.msndCno === 16385 || cue.category === 'speech') {
+        this.stopSpeech();
+      } else if (cue.msndCno === 12707 || cue.category === 'sfx') {
+        this.stopSfx();
+      } else {
+        this.stopAll();
+      }
       return;
     }
 
@@ -1005,7 +1134,7 @@ class Sound3DMMManager {
       }
       const wavItems = cue.playlist.filter((p) => p.audioData).map((p) => p.audioData!);
       if (wavItems.length > 0) {
-        void this.playAudioSequence(wavItems, Boolean(cue.loop));
+        void this.playAudioSequence(wavItems, Boolean(cue.loop), cue.category);
         return;
       }
     }
@@ -1020,7 +1149,14 @@ class Sound3DMMManager {
     if (cue.audioData) {
       const waitVoice = Boolean(cue.waitForFinish && !cue.loop);
       if (waitVoice) this.markPendingVoice(cue.id);
-      await this.playBase64Audio(cue.id, cue.audioData, Boolean(cue.loop), false, waitVoice);
+      await this.playBase64Audio(
+        cue.id,
+        cue.audioData,
+        Boolean(cue.loop),
+        false,
+        waitVoice,
+        cue.category || 'speech'
+      );
       return;
     }
     if (cue.msndCno !== undefined && cue.msndCno >= 0) {
@@ -1028,10 +1164,14 @@ class Sound3DMMManager {
     }
   }
 
-  private async playAudioSequence(urls: string[], loopLast: boolean) {
+  private async playAudioSequence(
+    urls: string[],
+    loopLast: boolean,
+    category: 'sfx' | 'speech' | 'music' = 'sfx'
+  ) {
     for (let i = 0; i < urls.length; i++) {
       const isLast = i === urls.length - 1;
-      await this.playBase64Audio(`seq_${i}`, urls[i], isLast && loopLast, !isLast);
+      await this.playBase64Audio(`seq_${i}`, urls[i], isLast && loopLast, !isLast, false, category);
     }
   }
 
@@ -1045,7 +1185,8 @@ class Sound3DMMManager {
     audioDataUrl: string,
     loop = false,
     waitEnd = false,
-    blockingVoice = false
+    blockingVoice = false,
+    category: 'sfx' | 'speech' | 'music' = 'sfx'
   ) {
     try {
       const ctx = await this.ensureReadyCtx();
@@ -1059,6 +1200,9 @@ class Sound3DMMManager {
       src.loop = Boolean(loop);
       this.connectSourceWithClarity(ctx, src, buf.sampleRate);
       this.activeSfxSources.add(src);
+      if (category === 'speech' || blockingVoice) this.activeSpeechSources.add(src);
+      else if (category === 'music') this.activeMusicWavSources.add(src);
+      else this.activeSfxOnlySources.add(src);
       if (loop) this.activeLoopSfxSources.add(src);
       if (blockingVoice) {
         const now = performance.now();
@@ -1070,6 +1214,9 @@ class Sound3DMMManager {
       await new Promise<void>((resolve) => {
         src.onended = () => {
           this.activeSfxSources.delete(src);
+          this.activeSpeechSources.delete(src);
+          this.activeMusicWavSources.delete(src);
+          this.activeSfxOnlySources.delete(src);
           this.activeLoopSfxSources.delete(src);
           if (blockingVoice) this.activeBlockingVoices.delete(id);
           resolve();
@@ -1082,11 +1229,18 @@ class Sound3DMMManager {
       try {
         const audio = new Audio(audioDataUrl);
         audio.loop = Boolean(loop);
-        if (blockingVoice) {
-          audio.onended = () => this.activeBlockingVoices.delete(id);
-          audio.onerror = () => this.activeBlockingVoices.delete(id);
-        }
+        const rec = { audio, category: blockingVoice ? ('speech' as const) : category };
+        this.activeHtmlAudios.add(rec);
+        audio.onended = () => {
+          this.activeHtmlAudios.delete(rec);
+          if (blockingVoice) this.activeBlockingVoices.delete(id);
+        };
+        audio.onerror = () => {
+          this.activeHtmlAudios.delete(rec);
+          if (blockingVoice) this.activeBlockingVoices.delete(id);
+        };
         void audio.play().catch(() => {
+          this.activeHtmlAudios.delete(rec);
           if (blockingVoice) this.activeBlockingVoices.delete(id);
         });
       } catch {

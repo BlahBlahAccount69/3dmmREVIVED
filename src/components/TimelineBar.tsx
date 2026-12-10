@@ -203,7 +203,8 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
         <input
           type="range"
           min={0}
-          max={totalFrames}
+          max={Math.max(1, totalFrames)}
+          disabled={totalFrames === 0}
           value={currentFrame}
           onChange={(e) => onSeekFrame(parseInt(e.target.value, 10))}
           className="w-full accent-amber-400 cursor-pointer h-2"

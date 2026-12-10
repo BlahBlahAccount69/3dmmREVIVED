@@ -317,9 +317,9 @@ function buildAevEntry(
   const dv = new DataView(out.buffer);
   dv.setInt32(0, aet, true);
   dv.setInt32(4, nfrm, true);
-  dv.setInt32(8, dnFrm, true);
-  dv.setInt32(12, irpt, true);
-  writeFixed16(dv, 16, dwrOffset);
+  dv.setInt32(8, irpt, true);
+  writeFixed16(dv, 12, dwrOffset);
+  dv.setInt32(16, dnFrm, true);
   if (varBytes.length > 0) out.set(varBytes, 20);
   return out;
 }
@@ -586,7 +586,7 @@ export async function exportMovieTo3mmBytes(movie: Movie): Promise<Uint8Array> {
     };
 
     const nfrmFirst = 1;
-    const nfrmLast = nfrmFirst + Math.max(1, scene.totalFrames) - 1;
+    const nfrmLast = nfrmFirst + Math.max(0, scene.totalFrames);
     const scenChildKids: ChunkKid[] = [];
 
     // 1. GGFR: Camera cuts (sevt=3) + Audio/MIDI cues (sevt=1)

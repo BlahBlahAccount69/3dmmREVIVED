@@ -394,21 +394,18 @@ export class ChunkyFile {
 
 const openArchivePromises = new Map<string, Promise<ChunkyFile>>();
 
-export function getArchive(path: string, preloadWhole = false): Promise<ChunkyFile> {
-  const fullKey = `${path}:full`;
-  const lazyKey = `${path}:lazy`;
-  if (!preloadWhole) {
-    const existingFull = openArchivePromises.get(fullKey);
-    if (existingFull) return existingFull;
-  }
-  const key = preloadWhole ? fullKey : lazyKey;
-  let p = openArchivePromises.get(key);
+export async function getArchive(path: string, preloadWhole = false): Promise<ChunkyFile> {
+  let p = openArchivePromises.get(path);
   if (!p) {
     p = ChunkyFile.fromUrl(path, preloadWhole).catch((err) => {
-      openArchivePromises.delete(key);
+      openArchivePromises.delete(path);
       throw err;
     });
-    openArchivePromises.set(key, p);
+    openArchivePromises.set(path, p);
   }
-  return p;
+  const cf = await p;
+  if (preloadWhole) {
+    await cf.ensureFullBuffer();
+  }
+  return cf;
 }

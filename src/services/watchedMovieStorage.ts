@@ -1,29 +1,34 @@
 import { ImportedAudioCue, Movie, Scene } from '../types/movie';
 
 export const WATCHED_MOVIE_STORAGE_KEY = '3dmm_watched_movie_v1';
-export const CUSTOM_SOUNDS_STORAGE_KEY = '3dmm_user_imported_sounds_v1';
-const LEGACY_LEAKED_SOUNDS_KEY = '3dmm_custom_sounds_v1';
+const LEGACY_SAVED_SOUNDS_KEYS = ['3dmm_user_imported_sounds_v1', '3dmm_custom_sounds_v1'];
 
-interface StoredWatchedMoviePayload {
-  version: 1;
-  savedAt: number;
-  movie: Movie;
-}
-
-export interface StoredCustomSound {
+export interface ProjectAudioItem {
   id: string;
   name: string;
   category: 'sfx' | 'speech' | 'music';
   audioData: string;
   midiData?: string;
   isMidi?: boolean;
-  waitForFinish?: boolean;
-  savedAt: number;
+  sourceLabel?: string;
 }
 
-interface StoredCustomSoundsPayload {
+interface StoredWatchedMoviePayload {
   version: 1;
-  items: StoredCustomSound[];
+  savedAt: number;
+  movie: Movie;
+  projectAudioLibrary?: ProjectAudioItem[];
+}
+
+function isValidProjectAudioItem(item: unknown): item is ProjectAudioItem {
+  if (!item || typeof item !== 'object') return false;
+  const obj = item as Partial<ProjectAudioItem>;
+  return (
+    typeof obj.id === 'string' &&
+    typeof obj.name === 'string' &&
+    (obj.category === 'sfx' || obj.category === 'speech' || obj.category === 'music') &&
+    (Boolean(obj.audioData) || Boolean(obj.midiData))
+  );
 }
 
 function isValidScene(s: unknown): s is Scene {
@@ -102,6 +107,17 @@ export function isCustomAudioCue(cue: ImportedAudioCue): boolean {
   return cue.msndCno === undefined && Boolean(cue.audioData || cue.midiData);
 }
 
+export function clearLegacyCustomSoundsStorage(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  for (const key of LEGACY_SAVED_SOUNDS_KEYS) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function clearWatchedMovieStorage(): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
@@ -111,23 +127,29 @@ export function clearWatchedMovieStorage(): void {
   }
 }
 
-export function saveWatchedMovieToStorage(movie: Movie): boolean {
+export function saveWatchedMovieToStorage(
+  movie: Movie,
+  projectAudioLibrary: ProjectAudioItem[] = []
+): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
   if (!isValidMovie(movie) || movie.scenes.length === 0) return false;
+
+  const cleanLibrary = projectAudioLibrary.filter(isValidProjectAudioItem).slice(0, 80);
 
   const basePayload: StoredWatchedMoviePayload = {
     version: 1,
     savedAt: Date.now(),
     movie,
+    ...(cleanLibrary.length > 0 ? { projectAudioLibrary: cleanLibrary } : {}),
   };
 
   try {
-    // 1. Save full movie intact (including all custom/TTS audio & MIDI data)
+    // 1. Save full movie + current project audio library intact
     if (trySetItem(WATCHED_MOVIE_STORAGE_KEY, JSON.stringify(basePayload))) {
       return true;
     }
 
-    // 2. Fallback for localStorage quota: strip inline blobs on stock SNDS.3CN cues while preserving custom audio
+    // 2. Fallback for localStorage quota: strip inline blobs on stock SNDS.3CN cues while preserving custom audio & library
     const compactMsndMovie: Movie = {
       ...movie,
       scenes: movie.scenes.map((sc) => ({
@@ -138,7 +160,12 @@ export function saveWatchedMovieToStorage(movie: Movie): boolean {
     if (
       trySetItem(
         WATCHED_MOVIE_STORAGE_KEY,
-        JSON.stringify({ version: 1, savedAt: Date.now(), movie: compactMsndMovie })
+        JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          movie: compactMsndMovie,
+          ...(cleanLibrary.length > 0 ? { projectAudioLibrary: cleanLibrary } : {}),
+        })
       )
     ) {
       return true;
@@ -164,109 +191,31 @@ export function saveWatchedMovieToStorage(movie: Movie): boolean {
   }
 }
 
-export function loadWatchedMovieFromStorage(): Movie | null {
+export function loadWatchedMovieStateFromStorage(): {
+  movie: Movie;
+  projectAudioLibrary: ProjectAudioItem[];
+} | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
+  clearLegacyCustomSoundsStorage();
   try {
     const raw = window.localStorage.getItem(WATCHED_MOVIE_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredWatchedMoviePayload> | Movie;
-    const candidate =
-      parsed && typeof parsed === 'object' && 'movie' in parsed
-        ? (parsed as StoredWatchedMoviePayload).movie
-        : (parsed as Movie);
+    const hasEnvelope = Boolean(parsed && typeof parsed === 'object' && 'movie' in parsed);
+    const candidate = hasEnvelope
+      ? (parsed as StoredWatchedMoviePayload).movie
+      : (parsed as Movie);
     if (!isValidMovie(candidate) || candidate.scenes.length === 0) return null;
-    return candidate;
+    const lib = hasEnvelope && Array.isArray((parsed as StoredWatchedMoviePayload).projectAudioLibrary)
+      ? ((parsed as StoredWatchedMoviePayload).projectAudioLibrary || []).filter(isValidProjectAudioItem)
+      : [];
+    return { movie: candidate, projectAudioLibrary: lib };
   } catch {
     return null;
   }
 }
 
-function isValidStoredCustomSound(item: unknown): item is StoredCustomSound {
-  if (!item || typeof item !== 'object') return false;
-  const obj = item as Partial<StoredCustomSound>;
-  return (
-    typeof obj.id === 'string' &&
-    typeof obj.name === 'string' &&
-    (obj.category === 'sfx' || obj.category === 'speech' || obj.category === 'music') &&
-    (Boolean(obj.audioData) || Boolean(obj.midiData))
-  );
+export function loadWatchedMovieFromStorage(): Movie | null {
+  return loadWatchedMovieStateFromStorage()?.movie ?? null;
 }
 
-export function loadCustomSoundsFromStorage(): StoredCustomSound[] {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
-  try {
-    try {
-      window.localStorage.removeItem(LEGACY_LEAKED_SOUNDS_KEY);
-    } catch {
-      // ignore
-    }
-    const raw = window.localStorage.getItem(CUSTOM_SOUNDS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as Partial<StoredCustomSoundsPayload> | StoredCustomSound[];
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.items)
-        ? parsed.items
-        : [];
-    return arr.filter(isValidStoredCustomSound);
-  } catch {
-    return [];
-  }
-}
-
-function saveCustomSoundsListToStorage(list: StoredCustomSound[]): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
-  const trimmed = list.slice(0, 50);
-  for (let limit = trimmed.length; limit >= 0; limit--) {
-    const slice = trimmed.slice(0, limit);
-    const payload: StoredCustomSoundsPayload = { version: 1, items: slice };
-    if (trySetItem(CUSTOM_SOUNDS_STORAGE_KEY, JSON.stringify(payload))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function cuePayloadSignature(item: {
-  category: 'sfx' | 'speech' | 'music';
-  audioData?: string;
-  midiData?: string;
-  name: string;
-}): string {
-  const data = item.midiData || item.audioData || '';
-  return `${item.category}::${item.name.trim().toLowerCase()}::${data.length}:${data.slice(0, 64)}`;
-}
-
-export function upsertCustomSoundInStorage(cue: ImportedAudioCue): StoredCustomSound[] {
-  if (!isCustomAudioCue(cue)) return loadCustomSoundsFromStorage();
-  const payloadAudio = cue.audioData || cue.playlist?.find((p) => p.audioData)?.audioData || '';
-  const payloadMidi = cue.midiData || cue.playlist?.find((p) => p.midiData)?.midiData;
-  if (!payloadAudio && !payloadMidi) return loadCustomSoundsFromStorage();
-
-  const category = inferCueCategory(cue);
-  const entry: StoredCustomSound = {
-    id: cue.id || 'csnd_' + Math.random().toString(36).substring(2, 9),
-    name: cue.filename || (category === 'music' ? 'Custom Music' : category === 'sfx' ? 'Custom SFX' : 'Custom Voice'),
-    category,
-    audioData: payloadAudio,
-    ...(payloadMidi ? { midiData: payloadMidi, isMidi: true } : {}),
-    ...(cue.waitForFinish ? { waitForFinish: true } : {}),
-    savedAt: Date.now(),
-  };
-
-  const existing = loadCustomSoundsFromStorage();
-  const sig = cuePayloadSignature(entry);
-  const deduped = [
-    entry,
-    ...existing.filter((item) => cuePayloadSignature(item) !== sig),
-  ];
-  saveCustomSoundsListToStorage(deduped);
-  return deduped;
-}
-
-export function removeCustomSoundFromStorage(id: string): StoredCustomSound[] {
-  const existing = loadCustomSoundsFromStorage();
-  const next = existing.filter((item) => item.id !== id);
-  saveCustomSoundsListToStorage(next);
-  return next;
-}
