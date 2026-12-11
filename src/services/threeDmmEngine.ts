@@ -8,8 +8,12 @@ import {
 } from './kauaiCodec';
 import {
   applyGlcrPalette,
+  decodeMbmpIndices,
+  DecodedTmapRaw,
+  decodeTmapRaw,
   decodeTmapToDataUrl,
   decodeTmapToTexture,
+  decodeZbmpRaw,
   decodeZbmpToDepthTexture,
   extractSkinHexFromTmap,
   loadBasePalette,
@@ -116,6 +120,46 @@ export interface TemplateRig {
 
 export type RenderMode = 'noShading' | 'shaded' | 'brender';
 
+export interface BRenderMaterialMeta {
+  indexBase: number;
+  indexRange: number;
+  ka: number;
+  kd: number;
+  ks: number;
+  power: number;
+  flags: number;
+  baseColorHex: string;
+  tmapRaw: DecodedTmapRaw | null;
+  txxf: { a: number; b: number; c: number; d: number; tx: number; ty: number } | null;
+}
+
+const brenderMetaRegistry = new Map<number, BRenderMaterialMeta>();
+let nextBrenderMetaId = 1;
+
+export function registerBrenderMeta(meta: BRenderMaterialMeta): number {
+  const id = nextBrenderMetaId++;
+  brenderMetaRegistry.set(id, meta);
+  return id;
+}
+
+/**
+ * Resolves intact BRenderMaterialMeta across THREE.Material.clone() boundaries
+ * (Three.js clone() JSON-serializes userData, which would strip Uint8Array buffers).
+ */
+export function getBrenderMeta(mat: THREE.Material | null | undefined): BRenderMaterialMeta | undefined {
+  if (!mat) return undefined;
+  const id = mat.userData?.brenderId;
+  if (typeof id === 'number') {
+    const found = brenderMetaRegistry.get(id);
+    if (found) return found;
+  }
+  const direct = mat.userData?.brender as BRenderMaterialMeta | undefined;
+  if (direct && (!direct.tmapRaw || direct.tmapRaw.pixels instanceof Uint8Array || direct.tmapRaw.rgba instanceof Uint8Array)) {
+    return direct;
+  }
+  return undefined;
+}
+
 export interface LoadedBackgroundView {
   bkgdCno: number;
   bkgdName: string;
@@ -133,7 +177,11 @@ export interface LoadedBackgroundView {
   camRightXZ: THREE.Vector3;
   palette: Palette256;
   backdropDataUrl: string | null;
+  mbmpIndices: Uint8Array | null;
   zbmpDepthTexture: THREE.DataTexture | null;
+  zbmpRaw: Uint16Array | null;
+  zbmpWidth: number;
+  zbmpHeight: number;
   lights: { type: number; color: number; intensity: number; matrix: THREE.Matrix4 }[];
 }
 
@@ -410,17 +458,24 @@ async function parseMtrlToThree(
 ): Promise<{ material: THREE.Material; tmapCno: number | null; skinHex: string | null }> {
   const data = await archive.readChunk('MTRL', mtrlMeta.cno);
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const flags = data.length >= 16 ? dv.getUint16(14, true) : 0;
-  const bIndexBase = data[14] ?? 0;
-  const cIndexRange = data[15] ?? 0;
-  // BR_MATF_TWO_SIDED = 0x0800; default BRender rendering is single-sided FrontSide
-  const matSide = (flags & 0x0800) !== 0 ? THREE.DoubleSide : THREE.FrontSide;
+  const ka = data.length >= 10 ? dv.getUint16(8, true) / 65535 : 0;
+  const kd = data.length >= 12 ? dv.getUint16(10, true) / 65535 : 1;
+  const ks = data.length >= 14 ? dv.getUint16(12, true) / 65535 : 0;
+  const bIndexBase = data[14] ?? 15;
+  const cIndexRange = data[15] ?? 7;
+  // Per SOC_MTRL.H & MTRL.CPP: offset 16..19 is BRS rPower (16.16 fixed),
+  // and _pbmtl->flags is always BR_MATF_LIGHT (0x01) | BR_MATF_SMOOTH (0x04).
+  const power = data.length >= 20 ? readFixed16(dv, 16) : 50;
+  const flags = 0x01 | 0x04;
+  const matSide = THREE.FrontSide;
 
   const tmapKid = archive.findKid(mtrlMeta, 'TMAP', 0) || archive.findKid(mtrlMeta, 'TMAP');
   if (tmapKid) {
     const tmapBytes = await archive.readChunk('TMAP', tmapKid.cno);
     const tex = decodeTmapToTexture(tmapBytes, palette);
+    const tmapRaw = decodeTmapRaw(tmapBytes);
     if (tex) {
+      let txxf: BRenderMaterialMeta['txxf'] = null;
       const txxfKid = archive.findKid(mtrlMeta, 'TXXF', 0) || archive.findKid(mtrlMeta, 'TXXF');
       if (txxfKid) {
         const txxfBytes = await archive.readChunk('TXXF', txxfKid.cno);
@@ -432,15 +487,11 @@ async function parseMtrlToThree(
           const d = readFixed16(tdv, 16);
           const tx = readFixed16(tdv, 20);
           const ty = readFixed16(tdv, 24);
+          txxf = { a, b, c, d, tx, ty };
 
-          tex.wrapS =
-            Math.abs(a) > 1.005 || Math.abs(c) > 0.01
-              ? THREE.RepeatWrapping
-              : THREE.ClampToEdgeWrapping;
-          tex.wrapT =
-            Math.abs(d) > 1.005 || Math.abs(b) > 0.01
-              ? THREE.RepeatWrapping
-              : THREE.ClampToEdgeWrapping;
+          // BRender always wraps UV coordinates modulo texture dimensions (perspzi.h / p_piz.c)
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.RepeatWrapping;
 
           if (Math.abs(b) < 1e-5 && Math.abs(c) < 1e-5) {
             tex.repeat.set(a, d);
@@ -454,14 +505,28 @@ async function parseMtrlToThree(
       }
 
       const skinHex = extractSkinHexFromTmap(tmapBytes, palette);
+      const material = new THREE.MeshStandardMaterial({
+        map: tex,
+        flatShading: false,
+        roughness: 0.7,
+        metalness: 0.05,
+        side: matSide,
+      });
+      const brenderMeta: BRenderMaterialMeta = {
+        indexBase: bIndexBase,
+        indexRange: cIndexRange,
+        ka,
+        kd,
+        ks,
+        power,
+        flags,
+        baseColorHex: '#ffffff',
+        tmapRaw,
+        txxf,
+      };
+      material.userData.brenderId = registerBrenderMeta(brenderMeta);
       return {
-        material: new THREE.MeshStandardMaterial({
-          map: tex,
-          flatShading: false,
-          roughness: 0.7,
-          metalness: 0.05,
-          side: matSide,
-        }),
+        material,
         tmapCno: tmapKid.cno,
         skinHex,
       };
@@ -479,14 +544,29 @@ async function parseMtrlToThree(
     b = palette[palIdx * 3 + 2];
   }
 
+  const col = new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+  const material = new THREE.MeshStandardMaterial({
+    color: col,
+    flatShading: false,
+    roughness: 0.65,
+    metalness: 0.08,
+    side: matSide,
+  });
+  const brenderMeta: BRenderMaterialMeta = {
+    indexBase: bIndexBase,
+    indexRange: cIndexRange,
+    ka,
+    kd,
+    ks,
+    power,
+    flags,
+    baseColorHex: '#' + col.getHexString(),
+    tmapRaw: null,
+    txxf: null,
+  };
+  material.userData.brenderId = registerBrenderMeta(brenderMeta);
   return {
-    material: new THREE.MeshStandardMaterial({
-      color: new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace),
-      flatShading: false,
-      roughness: 0.65,
-      metalness: 0.08,
-      side: matSide,
-    }),
+    material,
     tmapCno: null,
     skinHex: null,
   };
@@ -1265,7 +1345,7 @@ export function applyCostumeToRig(
           rig.baseMaterialColors[iprt] = std.color ? std.color.clone() : new THREE.Color(0xffffff);
           applyObjectShadingMode(
             meshes[iprt],
-            (rig.root.userData.renderMode as RenderMode) || 'noShading'
+            (rig.root.userData.renderMode as RenderMode) || 'brender'
           );
         }
         ibmtl++;
@@ -1291,7 +1371,7 @@ export function applyCostumeToRig(
             rig.baseMaterialColors[iprt] = std.color ? std.color.clone() : new THREE.Color(0xffffff);
             applyObjectShadingMode(
               meshes[iprt],
-              (rig.root.userData.renderMode as RenderMode) || 'noShading'
+              (rig.root.userData.renderMode as RenderMode) || 'brender'
             );
           }
         }
@@ -1849,6 +1929,9 @@ export function applyObjectShadingMode(root: THREE.Object3D, renderMode: RenderM
           opacity: litMat.opacity,
           alphaTest: litMat.alphaTest,
         });
+        if (litMat.userData?.brenderId !== undefined) {
+          unlitMat.userData.brenderId = litMat.userData.brenderId;
+        }
         mesh.userData.unlitMaterial = unlitMat;
       } else {
         if (unlitMat.map !== litMat.map) {
@@ -1960,25 +2043,32 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
     }
 
     let backdropDataUrl: string | null = null;
+    let mbmpIndices: Uint8Array | null = null;
     const mbmpMeta = bkgdsCn.findKid(targetCamMeta, 'MBMP');
     if (mbmpMeta) {
       const mbmpBytes = await bkgdsCn.readChunk('MBMP', mbmpMeta.cno);
       backdropDataUrl = mbmpToDataUrl(mbmpBytes, palette);
+      mbmpIndices = decodeMbmpIndices(mbmpBytes)?.indices ?? null;
     }
 
     let zbmpDepthTexture: THREE.DataTexture | null = null;
-    let zbData: { w: number; h: number; dv: DataView; pixStart: number } | null = null;
+    let zbmpRaw: Uint16Array | null = null;
+    let zbmpWidth = 544;
+    let zbmpHeight = 306;
     const zbmpMeta = bkgdsCn.findKid(targetCamMeta, 'ZBMP');
     if (zbmpMeta) {
       const zbmpBytes = await bkgdsCn.readChunk('ZBMP', zbmpMeta.cno);
       const decoded = decodeZbmpToDepthTexture(zbmpBytes);
       if (decoded) {
         zbmpDepthTexture = decoded.texture;
-        const zdv = new DataView(zbmpBytes.buffer, zbmpBytes.byteOffset, zbmpBytes.byteLength);
-        const pixStart = zbmpBytes.length - decoded.width * decoded.height * 2;
-        if (pixStart >= 8) {
-          zbData = { w: decoded.width, h: decoded.height, dv: zdv, pixStart };
-        }
+        zbmpWidth = decoded.width;
+        zbmpHeight = decoded.height;
+      }
+      const rawZ = decodeZbmpRaw(zbmpBytes);
+      if (rawZ) {
+        zbmpRaw = rawZ.z16;
+        zbmpWidth = rawZ.width;
+        zbmpHeight = rawZ.height;
       }
     }
 
@@ -1997,7 +2087,7 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
       }
     }
 
-    // Compute guaranteed visible, unoccluded stageOrigin for 'stage' mode across all 188 CAMs
+    // Compute guaranteed visible, unoccluded stageOrigin across all 188 CAMs using ZBMP surface & floor normals
     const safeFov = fovDeg > 1 ? fovDeg : 47;
     const safeHither = hither > 0.01 ? hither : 1;
     const safeYon = yon > 10 ? yon : 5000;
@@ -2006,108 +2096,124 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
     testCam.quaternion.copy(camQuaternion);
     testCam.updateMatrixWorld();
     testCam.matrixWorldInverse.copy(testCam.matrixWorld).invert();
+    const vpInv = new THREE.Matrix4()
+      .multiplyMatrices(testCam.projectionMatrix, testCam.matrixWorldInverse)
+      .invert();
 
-    const isVisibleStagePoint = (pt: THREE.Vector3, allowChestOnly = false) => {
-      const dist = pt.distanceTo(camPosition);
-      if (dist < Math.max(6, safeHither + 2) || dist > safeYon * 0.85) return false;
-      const p = pt.clone().project(testCam);
-      const maxX = allowChestOnly ? 0.85 : 0.72;
-      const minY = allowChestOnly ? -1.18 : -0.92;
-      const maxY = allowChestOnly ? 0.55 : 0.48;
-      if (p.z <= 0 || p.z >= 1 || Math.abs(p.x) > maxX || p.y < minY || p.y > maxY) return false;
-      if (!zbData) return true;
-
-      // Tier 1 requires chest (+5.0) and shins (+1.8) unoccluded; Tier 2 (behind tables/counters/booths) requires chest (+5.0) unoccluded
-      const heights = allowChestOnly ? [5.0] : [5.0, 1.8];
-      const tol = allowChestOnly ? 0.0008 : 0.0005;
-      for (const hOff of heights) {
-        const tp = new THREE.Vector3(pt.x, pt.y + hOff, pt.z).project(testCam);
-        if (tp.z <= 0 || tp.z >= 1 || Math.abs(tp.x) > 0.95 || Math.abs(tp.y) > 0.95) return false;
-        const px = Math.min(zbData.w - 1, Math.max(0, Math.round((tp.x * 0.5 + 0.5) * (zbData.w - 1))));
-        const py = Math.min(zbData.h - 1, Math.max(0, Math.round((1 - (tp.y * 0.5 + 0.5)) * (zbData.h - 1))));
-        const z16 = zbData.dv.getUint16(zbData.pixStart + (py * zbData.w + px) * 2, true);
-        const zbNdc = z16 >= 32767 ? 1.0 : z16 / 32768.0;
-        if (tp.z > zbNdc + tol) return false;
-      }
-      return true;
+    const readZAt = (px: number, py: number): number => {
+      if (!zbmpRaw) return 32767;
+      const cx = Math.min(zbmpWidth - 1, Math.max(0, px));
+      const cy = Math.min(zbmpHeight - 1, Math.max(0, py));
+      return zbmpRaw[cy * zbmpWidth + cx];
     };
 
-    // Tier 1: strict authored APOS visibility & ZBMP clearance
-    let stageOrigin = aposes.find((pt) => isVisibleStagePoint(pt, false))?.clone();
-    // Tier 2: chest-visible authored APOS (handles behind tables/counters/desks/airplane seats/banisters)
-    if (!stageOrigin) {
-      stageOrigin = aposes.find((pt) => isVisibleStagePoint(pt, true))?.clone();
-    }
-    // Tier 3: floor plane raycast scan (strict then relaxed)
-    if (!stageOrigin && zbData) {
-      const vpInv = new THREE.Matrix4()
-        .multiplyMatrices(testCam.projectionMatrix, testCam.matrixWorldInverse)
-        .invert();
-      const targetFloorY = apos.y;
-      for (const allowChestOnly of [false, true]) {
-        let bestScore = Infinity;
-        const nyList = [-0.45, -0.3, -0.6, -0.15, -0.75, 0.0, -0.88];
-        const nxList = [0, -0.22, 0.22, -0.45, 0.45, -0.65, 0.65];
-        for (const ny of nyList) {
-          for (const nx of nxList) {
-            const rayPt = new THREE.Vector3(nx, ny, 0.5).applyMatrix4(vpInv);
-            const dir = rayPt.sub(camPosition).normalize();
-            if (Math.abs(dir.y) > 0.02) {
-              const t = (targetFloorY - camPosition.y) / dir.y;
-              if (t >= Math.max(6, safeHither + 3) && t <= 160) {
-                const cand = camPosition.clone().addScaledVector(dir, t);
-                if (isVisibleStagePoint(cand, allowChestOnly)) {
-                  const score = Math.abs(nx) * 2.0 + Math.abs(t - 26) * 0.04 + Math.abs(ny + 0.45);
-                  if (score < bestScore) {
-                    bestScore = score;
-                    stageOrigin = cand;
-                  }
-                }
-              }
-            }
-          }
+    const isVisibleMode = (pt: THREE.Vector3, mode: 'full' | 'bust' | 'any'): boolean => {
+      const dist = pt.distanceTo(camPosition);
+      if (dist < Math.max(5.5, safeHither + 2) || dist > safeYon * 0.85) return false;
+      const p = pt.clone().project(testCam);
+      const maxX = mode === 'full' ? 0.72 : 0.85;
+      const minY = mode === 'full' ? -0.92 : -1.25;
+      const maxY = mode === 'full' ? 0.48 : 0.6;
+      if (p.z <= 0 || p.z >= 1 || Math.abs(p.x) > maxX || p.y < minY || p.y > maxY) return false;
+      if (!zbmpRaw) return true;
+
+      const heights = mode === 'full' ? [5.0, 1.8] : mode === 'bust' ? [5.0] : [5.0, 2.8, 1.8, 0.5];
+      for (const hOff of heights) {
+        const tp = new THREE.Vector3(pt.x, pt.y + hOff, pt.z).project(testCam);
+        if (tp.z <= 0 || tp.z >= 1 || Math.abs(tp.x) > 0.94 || Math.abs(tp.y) > 0.94) {
+          if (mode === 'any') continue;
+          return false;
         }
-        if (stageOrigin) break;
+        const px = Math.round((tp.x * 0.5 + 0.5) * (zbmpWidth - 1));
+        const py = Math.round((1 - (tp.y * 0.5 + 0.5)) * (zbmpHeight - 1));
+        const z16 = readZAt(px, py);
+        const zbNdc = z16 >= 32767 ? 1.0 : z16 / 32768.0;
+        if (tp.z <= zbNdc + 0.0008) {
+          if (mode === 'any') return true;
+        } else if (mode !== 'any') {
+          return false;
+        }
       }
+      return mode !== 'any';
+    };
+
+    const unprojectSurface = (nx: number, ny: number) => {
+      if (!zbmpRaw) return null;
+      const px = Math.round((nx * 0.5 + 0.5) * (zbmpWidth - 1));
+      const py = Math.round((1 - (ny * 0.5 + 0.5)) * (zbmpHeight - 1));
+      const zC = readZAt(px, py);
+      if (zC >= 32767) return null;
+      const pt = new THREE.Vector3(nx, ny, zC / 32768.0).applyMatrix4(vpInv);
+      const dist = pt.distanceTo(camPosition);
+      const step = 3;
+      const zR = readZAt(px + step, py);
+      const zL = readZAt(px - step, py);
+      const zU = readZAt(px, py - step);
+      const zD = readZAt(px, py + step);
+      if (zR >= 32767 || zL >= 32767 || zU >= 32767 || zD >= 32767) {
+        return { pt, normalY: 0, dist };
+      }
+      const pR = new THREE.Vector3(((px + step) / (zbmpWidth - 1)) * 2 - 1, 1 - (py / (zbmpHeight - 1)) * 2, zR / 32768).applyMatrix4(vpInv);
+      const pL = new THREE.Vector3(((px - step) / (zbmpWidth - 1)) * 2 - 1, 1 - (py / (zbmpHeight - 1)) * 2, zL / 32768).applyMatrix4(vpInv);
+      const pU = new THREE.Vector3((px / (zbmpWidth - 1)) * 2 - 1, 1 - ((py - step) / (zbmpHeight - 1)) * 2, zU / 32768).applyMatrix4(vpInv);
+      const pD = new THREE.Vector3((px / (zbmpWidth - 1)) * 2 - 1, 1 - ((py + step) / (zbmpHeight - 1)) * 2, zD / 32768).applyMatrix4(vpInv);
+      const nrm = new THREE.Vector3().crossVectors(pR.sub(pL), pU.sub(pD)).normalize();
+      return { pt, normalY: Math.abs(nrm.y), dist };
+    };
+
+    // Tier 1: strict authored APOS visibility & ZBMP clearance (prefer nearby stage points first)
+    let stageOrigin =
+      aposes.find((pt) => pt.distanceTo(camPosition) < 90 && isVisibleMode(pt, 'full'))?.clone() ||
+      aposes.find((pt) => isVisibleMode(pt, 'full'))?.clone();
+    // Tier 2: chest-visible authored APOS (handles behind tables/counters/desks/railings)
+    if (!stageOrigin) {
+      stageOrigin = aposes.find((pt) => isVisibleMode(pt, 'bust'))?.clone();
     }
-    // Tier 4: ZBMP visible-surface unprojection across central/lower screen band
-    if (!stageOrigin && zbData) {
-      const vpInv = new THREE.Matrix4()
-        .multiplyMatrices(testCam.projectionMatrix, testCam.matrixWorldInverse)
-        .invert();
+    // Tier 3: ZBMP horizontal-floor / surface-normal scan (normalY >= 0.55)
+    if (!stageOrigin && zbmpRaw) {
       let bestScore = Infinity;
-      const nySamples = [-0.45, -0.3, -0.6, -0.15, -0.75, 0.0];
-      const nxSamples = [0, -0.2, 0.2, -0.4, 0.4];
-      for (const ny of nySamples) {
-        for (const nx of nxSamples) {
-          const px = Math.min(zbData.w - 1, Math.max(0, Math.round((nx * 0.5 + 0.5) * (zbData.w - 1))));
-          const py = Math.min(zbData.h - 1, Math.max(0, Math.round((1 - (ny * 0.5 + 0.5)) * (zbData.h - 1))));
-          const z16 = zbData.dv.getUint16(zbData.pixStart + (py * zbData.w + px) * 2, true);
-          let cand: THREE.Vector3;
-          let dist: number;
-          if (z16 >= 32767) {
-            const rayPt = new THREE.Vector3(nx, ny, 0.5).applyMatrix4(vpInv);
-            const dir = rayPt.sub(camPosition).normalize();
-            dist = 24;
-            cand = camPosition.clone().addScaledVector(dir, dist);
-          } else {
-            const ndcZ = Math.max(0.01, Math.min(0.995, (z16 / 32768.0) - 0.004));
-            const surfPt = new THREE.Vector3(nx, ny, ndcZ).applyMatrix4(vpInv);
-            dist = surfPt.distanceTo(camPosition);
-            if (dist < Math.max(6, safeHither + 2) || dist > 160) continue;
-            // Step slightly toward camera & rest on floor/surface
-            const towardCam = camPosition.clone().sub(surfPt).normalize().multiplyScalar(2.5);
-            cand = surfPt.clone().add(towardCam);
-            if (Math.abs(cand.y - apos.y) < 3.5) cand.y = apos.y;
+      for (let ny = -0.85; ny <= 0.15; ny += 0.1) {
+        for (let nx = -0.65; nx <= 0.65; nx += 0.13) {
+          const s = unprojectSurface(nx, ny);
+          if (!s || s.normalY < 0.55 || s.dist < Math.max(6, safeHither + 2) || s.dist > 140) {
+            continue;
           }
-          if (isVisibleStagePoint(cand, true)) {
-            const score = Math.abs(nx) * 2.0 + Math.abs(dist - 24) * 0.05 + Math.abs(ny + 0.45);
+          const cand = s.pt.clone();
+          if (Math.abs(cand.y - apos.y) < 1.8) cand.y = apos.y;
+          const vFull = isVisibleMode(cand, 'full');
+          const vBust = vFull || isVisibleMode(cand, 'bust');
+          const vAny = vBust || isVisibleMode(cand, 'any');
+          if (vAny) {
+            const score =
+              (vFull ? 0 : vBust ? 10 : 20) +
+              Math.abs(nx) * 2.0 +
+              Math.abs(s.dist - 22) * 0.05;
             if (score < bestScore) {
               bestScore = score;
               stageOrigin = cand;
             }
           }
         }
+      }
+    }
+    // Tier 4: floor plane raycast scan
+    if (!stageOrigin && zbmpRaw) {
+      for (const ny of [-0.45, -0.3, -0.6, -0.15, 0.0]) {
+        for (const nx of [0, -0.2, 0.2, -0.4, 0.4]) {
+          const rayPt = new THREE.Vector3(nx, ny, 0.5).applyMatrix4(vpInv);
+          const dir = rayPt.sub(camPosition).normalize();
+          if (Math.abs(dir.y) > 0.02) {
+            const t = (apos.y - camPosition.y) / dir.y;
+            if (t >= 6 && t <= 120) {
+              const cand = camPosition.clone().addScaledVector(dir, t);
+              if (isVisibleMode(cand, 'bust') || isVisibleMode(cand, 'any')) {
+                stageOrigin = cand;
+                break;
+              }
+            }
+          }
+        }
+        if (stageOrigin) break;
       }
     }
     // Tier 5: safe camera-forward fallback
@@ -2141,7 +2247,11 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
       camRightXZ,
       palette,
       backdropDataUrl,
+      mbmpIndices,
       zbmpDepthTexture,
+      zbmpRaw,
+      zbmpWidth,
+      zbmpHeight,
       lights,
     };
     resolvedBgViewCache.set(key, loadedView);
@@ -2155,6 +2265,102 @@ export function loadBackgroundView(bkgdCno: number, icam: number): Promise<Loade
   });
   bgViewCache.set(key, tracked);
   return tracked;
+}
+
+/**
+ * Checks whether a 3D world point is unoccluded by the view's ZBMP and inside the camera frame.
+ */
+export function isWorldPointVisibleInView(
+  view: LoadedBackgroundView,
+  pt: THREE.Vector3,
+  mode: 'full' | 'bust' | 'any' = 'any'
+): boolean {
+  const safeFov = view.fovDeg > 1 ? view.fovDeg : 47;
+  const safeHither = view.hither > 0.01 ? view.hither : 1;
+  const safeYon = view.yon > 10 ? view.yon : 5000;
+  const dist = pt.distanceTo(view.camPosition);
+  if (dist < Math.max(5.5, safeHither + 2) || dist > safeYon * 0.85) return false;
+
+  const cam = new THREE.PerspectiveCamera(safeFov, 544 / 306, safeHither, safeYon);
+  cam.position.copy(view.camPosition);
+  cam.quaternion.copy(view.camQuaternion);
+  cam.updateMatrixWorld();
+  cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+
+  const p = pt.clone().project(cam);
+  const maxX = mode === 'full' ? 0.72 : 0.85;
+  const minY = mode === 'full' ? -0.92 : -1.25;
+  const maxY = mode === 'full' ? 0.48 : 0.6;
+  if (p.z <= 0 || p.z >= 1 || Math.abs(p.x) > maxX || p.y < minY || p.y > maxY) return false;
+
+  const zb = view.zbmpRaw;
+  if (!zb) return true;
+  const w = view.zbmpWidth;
+  const h = view.zbmpHeight;
+  const heights = mode === 'full' ? [5.0, 1.8] : mode === 'bust' ? [5.0] : [5.0, 2.8, 1.8, 0.5];
+  for (const hOff of heights) {
+    const tp = new THREE.Vector3(pt.x, pt.y + hOff, pt.z).project(cam);
+    if (tp.z <= 0 || tp.z >= 1 || Math.abs(tp.x) > 0.94 || Math.abs(tp.y) > 0.94) {
+      if (mode === 'any') continue;
+      return false;
+    }
+    const px = Math.min(w - 1, Math.max(0, Math.round((tp.x * 0.5 + 0.5) * (w - 1))));
+    const py = Math.min(h - 1, Math.max(0, Math.round((1 - (tp.y * 0.5 + 0.5)) * (h - 1))));
+    const z16 = zb[py * w + px];
+    const zbNdc = z16 >= 32767 ? 1.0 : z16 / 32768.0;
+    if (tp.z <= zbNdc + 0.0008) {
+      if (mode === 'any') return true;
+    } else if (mode !== 'any') {
+      return false;
+    }
+  }
+  return mode !== 'any';
+}
+
+/**
+ * Finds a guaranteed unoccluded, on-screen world placement position for any entity slot
+ * within a LoadedBackgroundView (falling back seamlessly when lateral offsets hit ZBMP geometry).
+ */
+export function findVisibleStagePlacement(
+  view: LoadedBackgroundView,
+  slot: number
+): THREE.Vector3 {
+  const origin = view.stageOrigin || view.apos;
+  if (slot === 0 && isWorldPointVisibleInView(view, origin, 'any')) {
+    return origin.clone();
+  }
+  const offsets = [0, 3.8, -3.8, 7.2, -7.2];
+  const lat = offsets[slot % offsets.length];
+  const dep = -Math.floor(slot / offsets.length) * 3.2;
+  const primary = origin
+    .clone()
+    .addScaledVector(view.camRightXZ, lat)
+    .addScaledVector(view.camForwardXZ, -dep);
+  if (
+    isWorldPointVisibleInView(view, primary, 'full') ||
+    isWorldPointVisibleInView(view, primary, 'bust') ||
+    isWorldPointVisibleInView(view, primary, 'any')
+  ) {
+    return primary;
+  }
+
+  for (const scale of [0.6, 0.35, -0.6, -1.0, 1.2]) {
+    const cand = origin
+      .clone()
+      .addScaledVector(view.camRightXZ, (lat || 3.5) * scale)
+      .addScaledVector(view.camForwardXZ, -dep);
+    if (isWorldPointVisibleInView(view, cand, 'any')) {
+      return cand;
+    }
+  }
+
+  for (const a of view.aposes) {
+    if (a.distanceToSquared(origin) > 1 && isWorldPointVisibleInView(view, a, 'any')) {
+      return a.clone();
+    }
+  }
+
+  return origin.clone();
 }
 
 let preloadPromise: Promise<void> | null = null;

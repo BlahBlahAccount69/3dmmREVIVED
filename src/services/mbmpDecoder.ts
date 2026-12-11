@@ -142,6 +142,67 @@ export function decodeMbmp(mbmpBytes: Uint8Array, palette: Palette256): DecodedM
   return { width, height, left, top, rgba };
 }
 
+export interface DecodedMbmpIndices {
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  indices: Uint8Array;
+}
+
+/**
+ * Decodes a Kauai MBMP chunk directly into an 8-bit palette index buffer
+ * matching BRender's BR_PMT_INDEX_8 background pixelmap.
+ */
+export function decodeMbmpIndices(mbmpBytes: Uint8Array): DecodedMbmpIndices | null {
+  if (mbmpBytes.length < 28) return null;
+  const dv = new DataView(mbmpBytes.buffer, mbmpBytes.byteOffset, mbmpBytes.byteLength);
+  const fMask = mbmpBytes[4] !== 0;
+  const bFill = mbmpBytes[5];
+  const left = dv.getInt32(8, true);
+  const top = dv.getInt32(12, true);
+  const right = dv.getInt32(16, true);
+  const bottom = dv.getInt32(20, true);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null;
+
+  const indices = new Uint8Array(width * height);
+  const rgcbOff = 28;
+  let pxOff = rgcbOff + height * 2;
+
+  for (let y = 0; y < height; y++) {
+    const rowLen = dv.getInt16(rgcbOff + y * 2, true);
+    const rowEnd = Math.min(mbmpBytes.length, pxOff + Math.max(0, rowLen));
+    let p = pxOff;
+    let x = 0;
+
+    while (p < rowEnd && x < width) {
+      x += mbmpBytes[p++];
+      if (p >= rowEnd || x >= width) break;
+      const opq = mbmpBytes[p++];
+      if (fMask) {
+        const count = Math.min(opq, width - x);
+        for (let k = 0; k < count; k++) {
+          indices[y * width + x + k] = bFill;
+        }
+        x += opq;
+      } else {
+        const count = Math.min(opq, width - x, rowEnd - p);
+        for (let k = 0; k < count; k++) {
+          indices[y * width + x + k] = mbmpBytes[p + k];
+        }
+        p += opq;
+        x += opq;
+      }
+    }
+
+    pxOff = rowEnd;
+  }
+
+  return { width, height, left, top, indices };
+}
+
 let sharedCanvas: HTMLCanvasElement | null = null;
 
 export function mbmpToDataUrl(mbmpBytes: Uint8Array, palette: Palette256): string | null {
@@ -155,6 +216,73 @@ export function mbmpToDataUrl(mbmpBytes: Uint8Array, palette: Palette256): strin
   const imgData = new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.width, decoded.height);
   ctx.putImageData(imgData, 0, 0);
   return sharedCanvas.toDataURL('image/png');
+}
+
+export interface DecodedTmapRaw {
+  width: number;
+  height: number;
+  type: number;
+  pixels: Uint8Array;
+  rgba?: Uint8Array;
+}
+
+/**
+ * Decodes a BRender TMAP chunk into its native 8-bit indexed pixel buffer (type 3)
+ * or RGB buffer fallback for direct software rasterization in the Blazing Renderer.
+ */
+export function decodeTmapRaw(tmapBytes: Uint8Array): DecodedTmapRaw | null {
+  if (tmapBytes.length < 20) return null;
+  const dv = new DataView(tmapBytes.buffer, tmapBytes.byteOffset, tmapBytes.byteLength);
+  const cbRow = dv.getInt16(4, true);
+  const type = tmapBytes[6];
+  const width = dv.getInt16(12, true);
+  const height = dv.getInt16(14, true);
+  if (width <= 0 || height <= 0 || width > 2048 || height > 2048) return null;
+
+  const pixStart = tmapBytes.length - height * cbRow;
+  const dataStart = pixStart >= 18 ? pixStart : 20;
+
+  if (type === 3) {
+    const pixels = new Uint8Array(width * height);
+    for (let y = 0; y < height; y++) {
+      const rowOff = dataStart + y * cbRow;
+      for (let x = 0; x < width; x++) {
+        pixels[y * width + x] = tmapBytes[rowOff + x] ?? 0;
+      }
+    }
+    return { width, height, type, pixels };
+  }
+
+  if (type === 4 || type === 5 || type === 6) {
+    const rgba = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const rowOff = dataStart + y * cbRow;
+      for (let x = 0; x < width; x++) {
+        const dst = (y * width + x) * 4;
+        if (type === 4 || type === 5) {
+          const val = dv.getUint16(rowOff + x * 2, true);
+          if (type === 4) {
+            rgba[dst + 0] = ((val >> 10) & 31) << 3;
+            rgba[dst + 1] = ((val >> 5) & 31) << 3;
+            rgba[dst + 2] = (val & 31) << 3;
+          } else {
+            rgba[dst + 0] = ((val >> 11) & 31) << 3;
+            rgba[dst + 1] = ((val >> 5) & 63) << 2;
+            rgba[dst + 2] = (val & 31) << 3;
+          }
+        } else {
+          const p = rowOff + x * 3;
+          rgba[dst + 0] = tmapBytes[p + 2] ?? 0;
+          rgba[dst + 1] = tmapBytes[p + 1] ?? 0;
+          rgba[dst + 2] = tmapBytes[p + 0] ?? 0;
+        }
+        rgba[dst + 3] = 255;
+      }
+    }
+    return { width, height, type, pixels: new Uint8Array(0), rgba };
+  }
+
+  return null;
 }
 
 /**
@@ -358,4 +486,32 @@ export function decodeZbmpToDepthTexture(
   texture.needsUpdate = true;
 
   return { width, height, texture };
+}
+
+export interface DecodedZbmpRaw {
+  width: number;
+  height: number;
+  z16: Uint16Array;
+}
+
+/**
+ * Decodes a 16-bit BRender ZBMP chunk into a top-to-bottom Uint16Array
+ * matching 544x306 screen pixel coordinates (0 = near, 32767/65535 = far background).
+ */
+export function decodeZbmpRaw(zbmpBytes: Uint8Array): DecodedZbmpRaw | null {
+  if (zbmpBytes.length < 12) return null;
+  const dv = new DataView(zbmpBytes.buffer, zbmpBytes.byteOffset, zbmpBytes.byteLength);
+  const width = dv.getInt16(8, true);
+  const height = dv.getInt16(10, true);
+  if (width <= 0 || height <= 0 || width > 2048 || height > 2048) return null;
+
+  const expectedPixBytes = width * height * 2;
+  const pixStart = zbmpBytes.length - expectedPixBytes;
+  if (pixStart < 8) return null;
+
+  const z16 = new Uint16Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    z16[i] = dv.getUint16(pixStart + i * 2, true);
+  }
+  return { width, height, z16 };
 }

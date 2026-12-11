@@ -99,6 +99,7 @@ export interface ScreenTextRun {
   color?: string;
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
 }
 
 export interface ScreenTextBox {
@@ -111,6 +112,7 @@ export interface ScreenTextBox {
   bgColor?: string;
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
   startFrame: number;
   endFrame: number;
   left: number;

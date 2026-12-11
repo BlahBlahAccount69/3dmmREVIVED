@@ -15,7 +15,7 @@ import {
   TdtTextEntity,
 } from '../types/movie';
 import { ChunkyFile } from './chunkyParser';
-import { parseGG, parseGL, readBmat34ToMatrix4, readFixed16, readTagReversed } from './kauaiCodec';
+import { parseGG, parseGL, readBmat34ToMatrix4, readFixed16, readStn, readTagReversed } from './kauaiCodec';
 import {
   anidToTdtAction,
   CatalogSceneItem,
@@ -347,42 +347,79 @@ export async function loadOfficial3mmMovie(
           bgColor = acrToHex(rtxDv.getUint32(12, true));
         }
 
-        if (rtxBytes.length >= 20) {
-          const strLen = rtxBytes[18];
-          if (strLen > 0 && 19 + strLen <= rtxBytes.length) {
-            const parsedFont = Array.from(rtxBytes.subarray(19, 19 + strLen), (b) =>
-              String.fromCharCode(b)
-            )
-              .join('')
-              .replace(/\0/g, '')
-              .trim();
-            if (parsedFont) defaultFontName = parsedFont;
+        const decodeStnAt = (bytes: Uint8Array, off: number, maxEnd: number): string => {
+          if (off + 3 > maxEnd) return '';
+          const oskLo = bytes[off];
+          const oskHi = bytes[off + 1];
+          const count = bytes[off + 2];
+          if (count <= 0) return '';
+          if (oskLo === 5 && oskHi === 5) {
+            const end = Math.min(maxEnd, off + 3 + count * 2);
+            let out = '';
+            for (let p = off + 3; p + 1 < end; p += 2) {
+              const code = bytes[p] | (bytes[p + 1] << 8);
+              if (code === 0) break;
+              out += String.fromCharCode(code);
+            }
+            return out.trim();
           }
+          return readStn(bytes, off, maxEnd).replace(/\0/g, '').trim();
+        };
+
+        if (rtxBytes.length >= 20) {
+          const parsedFont = decodeStnAt(rtxBytes, 16, rtxBytes.length);
+          if (parsedFont) defaultFontName = parsedFont;
         }
 
-        // Parse child AGPA font table
+        // Parse child AGPA font argument table (Kauai AG: ivMac entries, cbFixed=4, [onn(4), osk(2), stn])
         const agpaFonts = new Map<number, string>();
         for (const agKid of chunky.findKids(rtxKid.meta, 'AGPA')) {
           const agBytes = await chunky.readChunk('AGPA', agKid.meta.cno);
-          if (agBytes.length >= 34) {
-            const len = agBytes[32];
-            if (len > 0 && 33 + len <= agBytes.length) {
-              const nm = Array.from(agBytes.subarray(33, 33 + len), (b) =>
-                String.fromCharCode(b)
-              )
-                .join('')
-                .replace(/\0/g, '')
-                .trim();
-              if (nm) agpaFonts.set(agKid.kid.chid + 1, nm);
+          if (agBytes.length >= 20) {
+            try {
+              const gg = parseGG(agBytes);
+              for (let i = 0; i < gg.count; i++) {
+                const e = gg.getEntry(i);
+                if (e.totalLength <= 0 || e.varOffset + 6 > agBytes.length) continue;
+                const entryEnd = Math.min(agBytes.length, e.fixedOffset + e.totalLength);
+                const cact = gg.dv.getUint32(e.fixedOffset, true);
+                if (cact === 0) continue;
+
+                let nm = decodeStnAt(agBytes, e.varOffset + 6, entryEnd);
+                if (!nm) {
+                  for (let scan = e.varOffset; scan + 4 <= entryEnd; scan++) {
+                    if (
+                      (agBytes[scan] === 3 && agBytes[scan + 1] === 3) ||
+                      (agBytes[scan] === 5 && agBytes[scan + 1] === 5)
+                    ) {
+                      const cand = decodeStnAt(agBytes, scan, entryEnd);
+                      if (cand && /^[\x20-\x7e]+$/.test(cand)) {
+                        nm = cand;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (nm) agpaFonts.set(i + 1, nm);
+              }
+            } catch {
+              if (agBytes.length >= 34) {
+                const nm = decodeStnAt(agBytes, 30, agBytes.length);
+                if (nm) agpaFonts.set(agKid.kid.chid + 1, nm);
+              }
             }
           }
         }
 
-        // Collect raw TEXT string keeping exact char offsets for GLMP runs
+        // Collect raw TEXT string keeping exact CRLF character count so GLMP cp offsets align cleanly
         const rawTextChunks: string[] = [];
-        for (const txtKid of chunky.findKids(rtxKid.meta, 'TEXT')) {
+        const textKids = chunky
+          .findKids(rtxKid.meta, 'TEXT')
+          .sort((a, b) => a.kid.chid - b.kid.chid);
+        for (const txtKid of textKids) {
           const txtBytes = await chunky.readChunk('TEXT', txtKid.meta.cno);
-          const startOff = txtBytes.length >= 2 && txtBytes[0] === 3 && txtBytes[1] === 3 ? 2 : 0;
+          // TXRD::_FReadChunk unconditionally skips the leading 2-byte short osk header in TEXT
+          const startOff = txtBytes.length >= 2 ? 2 : 0;
           const decodedRaw = Array.from(txtBytes.subarray(startOff), (b) => {
             if (b === 0x95) return '•';
             if (b === 0x93 || b === 0x94) return '"';
@@ -393,8 +430,9 @@ export async function loadOfficial3mmMovie(
           if (decodedRaw.length > 0) rawTextChunks.push(decodedRaw);
         }
 
-        const rawCombined = rawTextChunks.join('\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        if (rawCombined.trim().length === 0) continue;
+        const rawExact = rawTextChunks.join('');
+        const normalizedCombined = rawExact.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (normalizedCombined.trim().length === 0) continue;
 
         interface GlmpEvent {
           cp: number;
@@ -421,27 +459,61 @@ export async function loadOfficial3mmMovie(
           glmpEvents.sort((x, y) => x.cp - y.cp || x.order - y.order);
         }
 
-        // Build exact character-range runs from GLMP events
+        // Build exact character-range runs from raw GLMP cp offsets BEFORE normalizing \r\n -> \n
         let curFont = defaultFontName;
         let curSize = baseFontSize;
         let curBold = false;
         let curItalic = false;
-        let curColor: string | undefined;
+        let curUnderline = false;
+        let curColor: string | undefined = '#000000';
 
         const applyGlmpEv = (ev: GlmpEvent) => {
           if (ev.tag === 1) {
             curBold = (ev.a & 1) !== 0;
             curItalic = (ev.a & 2) !== 0;
+            curUnderline = (ev.a & 4) !== 0;
             curSize = Math.max(8, Math.min(72, baseFontSize + ev.b));
           } else if (ev.tag === 2) {
-            const agName = ev.a > 0 ? agpaFonts.get(ev.a) : agpaFonts.get(1);
-            if (agName) curFont = agName;
+            const fontIdx = ev.u32 & 0xffffff;
+            if (ev.u32 === 0 || (ev.a <= 0 && fontIdx <= 0)) {
+              curFont = defaultFontName;
+            } else {
+              const agName = agpaFonts.get(ev.a > 0 ? ev.a : fontIdx) || agpaFonts.get(fontIdx);
+              if (agName) curFont = agName;
+            }
           } else if (ev.tag === 3) {
-            curColor = acrToHex(ev.u32);
+            curColor = ev.u32 === 0 ? '#000000' : acrToHex(ev.u32) || '#000000';
           }
         };
 
-        const runs: ScreenTextRun[] = [];
+        const rawRuns: ScreenTextRun[] = [];
+        const pushSlice = (rawSlice: string) => {
+          const cleanText = rawSlice.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          if (!cleanText) return;
+          const prev = rawRuns[rawRuns.length - 1];
+          if (
+            prev &&
+            prev.fontName === curFont &&
+            prev.fontSize === curSize &&
+            prev.color === curColor &&
+            prev.bold === curBold &&
+            prev.italic === curItalic &&
+            prev.underline === curUnderline
+          ) {
+            prev.text += cleanText;
+          } else {
+            rawRuns.push({
+              text: cleanText,
+              fontName: curFont,
+              fontSize: curSize,
+              color: curColor,
+              bold: curBold,
+              italic: curItalic,
+              underline: curUnderline,
+            });
+          }
+        };
+
         if (glmpEvents.length > 0) {
           let cursor = 0;
           let idx = 0;
@@ -450,77 +522,67 @@ export async function loadOfficial3mmMovie(
             idx++;
           }
           while (idx < glmpEvents.length) {
-            const nextCp = Math.min(rawCombined.length, glmpEvents[idx].cp);
+            const nextCp = Math.min(rawExact.length, glmpEvents[idx].cp);
             if (nextCp > cursor) {
-              runs.push({
-                text: rawCombined.slice(cursor, nextCp),
-                fontName: curFont,
-                fontSize: curSize,
-                color: curColor,
-                bold: curBold,
-                italic: curItalic,
-              });
+              pushSlice(rawExact.slice(cursor, nextCp));
               cursor = nextCp;
             }
             while (
               idx < glmpEvents.length &&
-              Math.min(rawCombined.length, glmpEvents[idx].cp) <= nextCp
+              Math.min(rawExact.length, glmpEvents[idx].cp) <= nextCp
             ) {
               applyGlmpEv(glmpEvents[idx]);
               idx++;
             }
           }
-          if (cursor < rawCombined.length) {
-            runs.push({
-              text: rawCombined.slice(cursor),
-              fontName: curFont,
-              fontSize: curSize,
-              color: curColor,
-              bold: curBold,
-              italic: curItalic,
-            });
+          if (cursor < rawExact.length) {
+            pushSlice(rawExact.slice(cursor));
           }
         }
 
         const primaryRun =
-          runs.find((r) => r.text.trim().length > 0) ||
-          runs[0] || {
-            text: rawCombined,
+          rawRuns.find((r) => r.text.trim().length > 0) ||
+          rawRuns[0] || {
+            text: normalizedCombined,
             fontName: curFont,
             fontSize: curSize,
             color: curColor,
             bold: curBold,
             italic: curItalic,
+            underline: curUnderline,
           };
 
         const hasMultiStyleRuns =
-          runs.length > 1 &&
-          runs.some(
+          rawRuns.length > 1 &&
+          rawRuns.some(
             (r) =>
               r.fontName !== primaryRun.fontName ||
               r.fontSize !== primaryRun.fontSize ||
               r.color !== primaryRun.color ||
               r.bold !== primaryRun.bold ||
-              r.italic !== primaryRun.italic
+              r.italic !== primaryRun.italic ||
+              r.underline !== primaryRun.underline
           );
 
         const isCreditsScroll =
           explicitScrollFlag === 1 ||
           (fStory === 0 &&
             ((tbLast >= 2147483640 &&
-              (rawCombined.includes('\n') || startFrame >= Math.max(0, totalFrames - 2))) ||
-              (rawCombined.includes('\n') && bottom - top >= 48)));
+              (normalizedCombined.includes('\n') ||
+                startFrame >= Math.max(0, totalFrames - 2))) ||
+              (normalizedCombined.includes('\n') && bottom - top >= 48)));
 
         textBoxes.push({
           id: `tbox_${sIdx}_${tIdx}_${tbMeta.cno}`,
-          text: rawCombined,
-          ...(hasMultiStyleRuns ? { runs } : {}),
+          text: normalizedCombined,
+          ...(hasMultiStyleRuns ? { runs: rawRuns } : {}),
           fontName: primaryRun.fontName || defaultFontName,
           fontSize: primaryRun.fontSize ?? baseFontSize,
           color: primaryRun.color,
           bgColor,
           bold: Boolean(primaryRun.bold),
           italic: Boolean(primaryRun.italic),
+          underline: Boolean(primaryRun.underline),
           startFrame,
           endFrame,
           left,

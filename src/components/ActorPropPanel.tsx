@@ -1076,16 +1076,30 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
                   <label className="flex flex-col gap-0.5">
                     <span className="text-purple-200">Font:</span>
                     <select
-                      value={new2dFont}
-                      onChange={(e) => setNew2dFont(e.target.value)}
+                      value={FONT_2D_OPTIONS.includes(new2dFont) ? new2dFont : '__custom__'}
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') setNew2dFont(e.target.value);
+                      }}
                       className="studio-well px-1.5 py-1 text-white focus:outline-none"
                     >
                       {FONT_2D_OPTIONS.map((fn) => (
-                        <option key={fn} value={fn}>
+                        <option key={fn} value={fn} className="bg-[#1b0933] text-white">
                           {fn}
                         </option>
                       ))}
+                      {!FONT_2D_OPTIONS.includes(new2dFont) && (
+                        <option value="__custom__" className="bg-[#1b0933] text-amber-200">
+                          {new2dFont || 'Custom Font'}
+                        </option>
+                      )}
                     </select>
+                    <input
+                      type="text"
+                      value={new2dFont}
+                      onChange={(e) => setNew2dFont(e.target.value)}
+                      placeholder="Or type installed font..."
+                      className="studio-well px-1.5 py-0.5 text-[10px] text-amber-100 focus:outline-none mt-0.5"
+                    />
                   </label>
                   <label className="flex flex-col gap-0.5">
                     <span className="text-purple-200">Placement:</span>
@@ -1948,11 +1962,23 @@ export const ActorPropPanel: React.FC<ActorPropPanelProps> = ({
                     ...(selectedTextBox.fontName ? [selectedTextBox.fontName] : []),
                   ])
                 ).map((fn) => (
-                  <option key={fn} value={fn}>
+                  <option key={fn} value={fn} className="bg-[#1b0933] text-white">
                     {fn}
                   </option>
                 ))}
               </select>
+              <input
+                type="text"
+                value={selectedTextBox.fontName}
+                onChange={(e) =>
+                  onUpdateTextBox(selectedTextBox.id, {
+                    fontName: e.target.value,
+                    runs: undefined,
+                  })
+                }
+                placeholder="Or type installed font..."
+                className="studio-well px-1.5 py-0.5 text-[10px] text-amber-100 focus:outline-none mt-0.5"
+              />
             </label>
             <label className="flex flex-col gap-0.5">
               <span className="text-purple-200">Size: {selectedTextBox.fontSize ?? 14}</span>

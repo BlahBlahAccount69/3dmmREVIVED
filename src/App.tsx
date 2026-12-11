@@ -14,11 +14,15 @@ import {
   TdtTextEntity,
 } from './types/movie';
 import { createDefaultMovie, createEmptyScene } from './services/defaultMovie';
+import * as THREE from 'three';
 import {
   CatalogActorItem,
   CatalogPropItem,
   CatalogSceneItem,
+  findVisibleStagePlacement,
+  getCachedBackgroundView,
   getTdtActionCelCount,
+  isWorldPointVisibleInView,
   LoadedBackgroundView,
   loadTemplate,
   loadThreeDmmCatalog,
@@ -156,7 +160,7 @@ export default function App() {
   const [rotateMode, setRotateMode] = useState(false);
   const [isRecordingMovement, setIsRecordingMovement] = useState(false);
   const [enableInterpolation, setEnableInterpolation] = useState(false);
-  const [renderMode, setRenderMode] = useState<RenderMode>('noShading');
+  const [renderMode, setRenderMode] = useState<RenderMode>('brender');
   const [clearAudio, setClearAudio] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [mobileTab, setMobileTab] = useState<'stage' | 'cast'>('stage');
@@ -798,6 +802,57 @@ export default function App() {
     if (!currentScene) return;
     const updated = [...movie.scenes];
     if (currentFrame === 0 && (!currentScene.cameraCuts || currentScene.cameraCuts.length <= 1)) {
+      let nextActors = currentScene.actors;
+      let nextProps = currentScene.props;
+      let nextTdts = currentScene.tdtTexts;
+
+      // In user-built world-coord scenes, if changing the initial View leaves static frame-0 objects
+      // offscreen or behind ZBMP foreground geometry, cleanly re-anchor them onto the new view's stage.
+      const isImportedScene = Boolean((currentScene as Scene & { isImported?: boolean }).isImported);
+      if (!isImportedScene && currentScene.coordMode === 'world' && currentScene.icam !== icam) {
+        const newView = getCachedBackgroundView(currentScene.bkgdCno, icam);
+        if (newView) {
+          const facingCamRotY = Math.atan2(-newView.camForwardXZ.x, -newView.camForwardXZ.z);
+          let slotCounter = 0;
+          const maybeReanchor = (
+            keyframes: Record<number, KeyframePosition>,
+            yBias = 0
+          ): Record<number, KeyframePosition> => {
+            const slot = slotCounter++;
+            const keys = Object.keys(keyframes);
+            const kf0 = keyframes[0];
+            if (keys.length > 1 || !kf0) return keyframes;
+            const pt = new THREE.Vector3(kf0.x, kf0.y - yBias, kf0.z);
+            if (isWorldPointVisibleInView(newView, pt, 'any')) {
+              return keyframes;
+            }
+            const placed = findVisibleStagePlacement(newView, slot);
+            return {
+              0: {
+                ...kf0,
+                x: placed.x,
+                y: placed.y + yBias,
+                z: placed.z,
+                rotY: facingCamRotY,
+              },
+            };
+          };
+
+          nextActors = currentScene.actors.map((a) => ({
+            ...a,
+            keyframes: maybeReanchor(a.keyframes, 0),
+          }));
+          nextProps = currentScene.props.map((p) => ({
+            ...p,
+            keyframes: maybeReanchor(p.keyframes, 0),
+          }));
+          nextTdts = currentScene.tdtTexts?.map((t) => ({
+            ...t,
+            keyframes: maybeReanchor(t.keyframes, 1.5),
+          }));
+        }
+      }
+
       updated[currentSceneIndex] = {
         ...currentScene,
         icam,
@@ -805,6 +860,9 @@ export default function App() {
         cameraCuts: currentScene.cameraCuts
           ? [{ frame: 0, icam, yaw: 0, pitch: 0 }]
           : undefined,
+        actors: nextActors,
+        props: nextProps,
+        ...(nextTdts !== undefined ? { tdtTexts: nextTdts } : {}),
       };
       setStatusMessage(`Switched to 3DMM Camera View #${icam + 1}.`);
     } else {
@@ -848,26 +906,42 @@ export default function App() {
     setStatusMessage(`Removed camera cut at Frame ${frame}.`);
   };
 
-  // Place new actor/prop/3D text using Camera-Aligned Stage Space (or world APOS for imported .3MM scenes)
+  // Place new actor/prop/3D text on an unoccluded ZBMP-verified spot for the active camera view
   const computePlacementForCurrentView = (slot: number): KeyframePosition => {
     const offsets = [0, 3.8, -3.8, 7.2, -7.2];
     const lateralStep = offsets[slot % offsets.length];
     const depthStep = -Math.floor(slot / offsets.length) * 3.2;
 
-    if (!currentScene || currentScene.coordMode !== 'world') {
+    const view =
+      (currentScene
+        ? getCachedBackgroundView(currentScene.bkgdCno, activeCamAtFrame.icam)
+        : null) || stageViewRef.current;
+
+    if (!currentScene || !view) {
       return { x: lateralStep, y: 0, z: depthStep, rotY: 0 };
     }
 
-    const view = stageViewRef.current;
-    if (!view) {
-      return { x: lateralStep, y: 0, z: depthStep, rotY: 0 };
-    }
-    const basePos = view.stageOrigin || view.apos;
-    const worldX = basePos.x + view.camRightXZ.x * lateralStep - view.camForwardXZ.x * depthStep;
-    const worldY = basePos.y;
-    const worldZ = basePos.z + view.camRightXZ.z * lateralStep - view.camForwardXZ.z * depthStep;
+    const placed = findVisibleStagePlacement(view, slot);
     const facingCamRotY = Math.atan2(-view.camForwardXZ.x, -view.camForwardXZ.z);
-    return { x: worldX, y: worldY, z: worldZ, rotY: facingCamRotY };
+
+    if (currentScene.coordMode === 'world') {
+      return { x: placed.x, y: placed.y, z: placed.z, rotY: facingCamRotY };
+    }
+
+    const o = view.stageOrigin || view.apos;
+    const r = view.camRightXZ;
+    const f = view.camForwardXZ;
+    const dx = placed.x - o.x;
+    const dy = placed.y - o.y;
+    const dz = placed.z - o.z;
+    const det = r.x * -f.z - -f.x * r.z;
+    let sx = lateralStep;
+    let sz = depthStep;
+    if (Math.abs(det) > 1e-6) {
+      sx = (-f.z * dx + f.x * dz) / det;
+      sz = (-r.z * dx + r.x * dz) / det;
+    }
+    return { x: sx, y: dy, z: sz, rotY: 0 };
   };
 
   const handleAddActor = (item: CatalogActorItem) => {
@@ -2828,7 +2902,7 @@ export default function App() {
             }}
             title="Rendering, Audio & Playback Settings"
             className={`studio-btn px-2.5 py-1 font-bold flex items-center gap-1.5 ${
-              enableInterpolation || renderMode !== 'noShading' || clearAudio
+              enableInterpolation || renderMode !== 'brender' || clearAudio
                 ? 'text-amber-300 border-amber-400'
                 : 'text-purple-100'
             }`}
@@ -3395,21 +3469,21 @@ export default function App() {
                     setRenderMode(next);
                     const label =
                       next === 'brender'
-                        ? 'Original Blazing Renderer Engine (From the original repository)'
+                        ? 'Original Blazing Renderer Engine'
                         : next === 'shaded'
                           ? 'Shaded'
                           : 'No Shading';
                     setStatusMessage(`Settings: Rendering set to ${label}.`);
                   }}
-                  className="studio-panel px-2 py-1 text-xs text-white focus:outline-none cursor-pointer max-w-[260px] min-w-0"
+                  className="studio-well bg-[#130729] px-2 py-1 text-xs text-white focus:outline-none cursor-pointer max-w-[260px] min-w-0"
                 >
-                  <option value="noShading">No Shading</option>
-                  <option value="shaded">Shaded</option>
-                  <option value="brender">Original Blazing Renderer Engine (From the original repository)</option>
+                  <option value="brender" className="bg-[#1b0933] text-white">Original Blazing Renderer Engine</option>
+                  <option value="noShading" className="bg-[#1b0933] text-white">No Shading</option>
+                  <option value="shaded" className="bg-[#1b0933] text-white">Shaded</option>
                 </select>
               </div>
               <span className="text-[11px] text-purple-200 leading-snug">
-                Default is <strong className="text-amber-200">No Shading</strong> (unlit textures, flat untextured objects, shadows OFF). Choose <strong className="text-amber-200">Shaded</strong> for smooth lighting &amp; shadows, or <strong className="text-amber-200">Original Blazing Renderer Engine (From the original repository)</strong> for 544×306 256-color palette &amp; 4×4 Bayer dithering.
+                Default is <strong className="text-amber-200">Original Blazing Renderer Engine</strong> (544×306 256-color palette, 16-bit ZBMP depth buffer &amp; 4×4 Bayer dithering). Switch to <strong className="text-amber-200">No Shading</strong> or <strong className="text-amber-200">Shaded</strong> for WebGL rendering.
               </span>
             </div>
 
@@ -3463,15 +3537,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setRenderMode('noShading');
+                  setRenderMode('brender');
                   setEnableInterpolation(false);
                   setClearAudio(false);
                   sound3DMM.setClearAudio(false);
-                  setStatusMessage('Reset settings to defaults: No Shading, All Switches OFF.');
+                  setStatusMessage('Reset settings to defaults: Original Blazing Renderer Engine, All Switches OFF.');
                 }}
                 className="studio-btn px-2.5 py-1 text-[11px] text-purple-200"
               >
-                Reset Defaults (All OFF)
+                Reset Defaults
               </button>
               <button
                 type="button"
