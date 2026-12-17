@@ -20,7 +20,7 @@ class AppErrorBoundary extends React.Component<
     return { error };
   }
 
-  render() {
+  override render() {
     if (this.state.error) {
       return (
         <div className="w-screen h-screen bg-[#160c2e] text-slate-100 flex items-center justify-center p-6">

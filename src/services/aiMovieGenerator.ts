@@ -37,7 +37,6 @@ import {
   type MoviePlotDigest,
   type PlotSpatialPoint,
 } from './aiTrainingContext';
-import { getArchive } from './chunkyParser';
 
 interface AiKeyframePlan {
   frame: number;
@@ -1414,7 +1413,6 @@ export function refineTrained3dmmChoreography(
       const firstKf = visibleKfs[0] || kfs[0];
       const lastKf = visibleKfs[visibleKfs.length - 1] || kfs[kfs.length - 1];
       const totalHoriz = Math.hypot(lastKf.x - firstKf.x, lastKf.z - firstKf.z);
-      const totalVert = Math.abs(lastKf.y - firstKf.y);
 
       const distinctNonRestCount = new Set(
         segs.map((s) => s.actionName.trim().toLowerCase()).filter((nm) => !isRestActionName(nm))
