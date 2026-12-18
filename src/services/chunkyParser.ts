@@ -50,10 +50,70 @@ function isChn2Header(bytes: Uint8Array): boolean {
   );
 }
 
+interface SplitArchiveInfo {
+  partSize: number;
+  totalSize: number;
+  partUrls: string[];
+}
+
+function stripUrlQueryAndHash(url: string): string {
+  return url.replace(/[?#].*$/, '');
+}
+
+function resolveSiblingUrl(baseUrl: string, siblingName: string): string {
+  try {
+    if (typeof document !== 'undefined' && document.baseURI) {
+      return new URL(siblingName, new URL(baseUrl, document.baseURI)).href;
+    }
+    if (/^https?:\/\//i.test(baseUrl)) {
+      return new URL(siblingName, baseUrl).href;
+    }
+  } catch {
+    // fallback below
+  }
+  const clean = stripUrlQueryAndHash(baseUrl);
+  const slash = clean.lastIndexOf('/');
+  return slash >= 0 ? `${clean.slice(0, slash + 1)}${siblingName}` : siblingName;
+}
+
+function isKnownSplitArchiveUrl(url: string): boolean {
+  return /(?:^|\/)(TMPLS\.3CN|BKGDS\.3CN)(?:[?#].*)?$/i.test(url);
+}
+
+async function tryLoadSplitArchiveInfo(url: string): Promise<SplitArchiveInfo | null> {
+  const manifestUrl = `${stripUrlQueryAndHash(url)}.parts.json`;
+  try {
+    const res = await fetchWithRetry(manifestUrl, { cache: 'default' }, 2);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      partSize?: number;
+      totalSize?: number;
+      parts?: string[];
+    };
+    if (
+      !json ||
+      typeof json.partSize !== 'number' ||
+      typeof json.totalSize !== 'number' ||
+      !Array.isArray(json.parts) ||
+      json.parts.length === 0
+    ) {
+      return null;
+    }
+    return {
+      partSize: json.partSize,
+      totalSize: json.totalSize,
+      partUrls: json.parts.map((p) => resolveSiblingUrl(url, p)),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Browser reader for Microsoft 3D Movie Maker CHN2 chunky archives (.3TH, .3CN, .3MM).
  * Uses cache-busted HTTP Range requests for lazy single-chunk reads and cleanly upgrades to a
  * single deduplicated full-buffer download when preloading or if a static CDN drops/throttles Range requests.
+ * Also supports transparent split-part archives (.parts.json + .partN) so every static file stays < 25 MiB.
  */
 export class ChunkyFile {
   public readonly url: string | null;
@@ -68,6 +128,8 @@ export class ChunkyFile {
   private consecutiveRangeFailures = 0;
   private activeRangeCount = 0;
   private rangeWaitQueue: Array<() => void> = [];
+  private splitInfo: SplitArchiveInfo | null = null;
+  private splitPartCache: Array<Uint8Array | null> | null = null;
   private static readonly MAX_CONCURRENT_RANGE = 8;
 
   private constructor(url: string | null) {
@@ -90,6 +152,94 @@ export class ChunkyFile {
     }
   }
 
+  private getSplitPartLength(partIdx: number): number {
+    if (!this.splitInfo) return 0;
+    const { partSize, totalSize, partUrls } = this.splitInfo;
+    if (partIdx === partUrls.length - 1) {
+      return totalSize - partIdx * partSize;
+    }
+    return partSize;
+  }
+
+  private maybeAssembleSplitFullBuffer(): Uint8Array | null {
+    if (!this.splitInfo || !this.splitPartCache) return null;
+    if (this.splitPartCache.some((p) => !p)) return null;
+    const combined = new Uint8Array(this.splitInfo.totalSize);
+    let off = 0;
+    for (const part of this.splitPartCache) {
+      if (!part) return null;
+      combined.set(part, off);
+      off += part.length;
+    }
+    this.fullBuffer = combined;
+    this.rangeSupported = false;
+    this.splitPartCache = null;
+    return combined;
+  }
+
+  private async readSplitRange(start: number, length: number, attempts = 3): Promise<Uint8Array | null> {
+    if (!this.splitInfo) return null;
+    if (this.fullBuffer && start + length <= this.fullBuffer.length) {
+      return this.fullBuffer.subarray(start, start + length);
+    }
+
+    const { partSize, totalSize, partUrls } = this.splitInfo;
+    if (start < 0 || start + length > totalSize) return null;
+
+    const firstPart = Math.floor(start / partSize);
+    const lastPart = Math.floor((start + length - 1) / partSize);
+    const out = firstPart === lastPart ? null : new Uint8Array(length);
+    let outOffset = 0;
+
+    for (let pIdx = firstPart; pIdx <= lastPart; pIdx++) {
+      const partGlobalStart = pIdx * partSize;
+      const partLen = this.getSplitPartLength(pIdx);
+      const localStart = pIdx === firstPart ? start - partGlobalStart : 0;
+      const localEnd = pIdx === lastPart ? start + length - 1 - partGlobalStart : partLen - 1;
+      const expectedLen = localEnd - localStart + 1;
+
+      const cachedPart = this.splitPartCache?.[pIdx];
+      let sliceBytes: Uint8Array | null = null;
+      if (cachedPart && localEnd < cachedPart.length) {
+        sliceBytes = cachedPart.subarray(localStart, localEnd + 1);
+      } else {
+        const res = await fetchWithRetry(
+          partUrls[pIdx],
+          {
+            headers: { Range: `bytes=${localStart}-${localEnd}` },
+            cache: 'default',
+          },
+          attempts
+        );
+        if (res.status === 206) {
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          if (bytes.length === expectedLen) {
+            sliceBytes = bytes;
+          }
+        } else if (res.status === 200) {
+          const fullPart = new Uint8Array(await res.arrayBuffer());
+          if (fullPart.length === partLen) {
+            if (!this.splitPartCache) {
+              this.splitPartCache = new Array<Uint8Array | null>(partUrls.length).fill(null);
+            }
+            this.splitPartCache[pIdx] = fullPart;
+            this.maybeAssembleSplitFullBuffer();
+            sliceBytes = fullPart.subarray(localStart, localEnd + 1);
+          }
+        } else if (res.status === 416) {
+          this.rangeSupported = false;
+        }
+      }
+
+      if (!sliceBytes) return null;
+      if (!out) return sliceBytes;
+      out.set(sliceBytes, outOffset);
+      outOffset += sliceBytes.length;
+    }
+
+    return out;
+  }
+
   public static fromBuffer(buffer: ArrayBuffer | Uint8Array, url: string | null = null): ChunkyFile {
     const cf = new ChunkyFile(url);
     const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -107,7 +257,38 @@ export class ChunkyFile {
 
   public static async fromUrl(url: string, preloadWhole = false): Promise<ChunkyFile> {
     const cf = new ChunkyFile(url);
+
+    if (isKnownSplitArchiveUrl(url)) {
+      const splitInfo = await tryLoadSplitArchiveInfo(url);
+      if (splitInfo) {
+        cf.splitInfo = splitInfo;
+        cf.splitPartCache = new Array<Uint8Array | null>(splitInfo.partUrls.length).fill(null);
+      }
+    }
+
     if (preloadWhole) {
+      await cf.loadFullBuffer();
+      return cf;
+    }
+
+    if (cf.splitInfo) {
+      try {
+        const headBuf = await cf.readSplitRange(0, 64, 2);
+        if (headBuf && isChn2Header(headBuf)) {
+          const dv = new DataView(headBuf.buffer, headBuf.byteOffset, headBuf.byteLength);
+          const fpIndex = dv.getInt32(20, true);
+          const cbIndex = dv.getInt32(24, true);
+          const idxBuf = await cf.readSplitRange(fpIndex, cbIndex, 2);
+          if (idxBuf && idxBuf.length === cbIndex) {
+            cf.rangeSupported = true;
+            cf.parseIndex(idxBuf);
+            return cf;
+          }
+        }
+      } catch {
+        // Fallback to full split-buffer load below
+      }
+      cf.rangeSupported = false;
       await cf.loadFullBuffer();
       return cf;
     }
@@ -118,6 +299,15 @@ export class ChunkyFile {
         { headers: { Range: 'bytes=0-63' }, cache: 'default' },
         2
       );
+      if (headRes.status === 404) {
+        const splitInfo = await tryLoadSplitArchiveInfo(url);
+        if (splitInfo) {
+          cf.splitInfo = splitInfo;
+          cf.splitPartCache = new Array<Uint8Array | null>(splitInfo.partUrls.length).fill(null);
+          await cf.loadFullBuffer();
+          return cf;
+        }
+      }
       if (headRes.status === 206) {
         const headBuf = new Uint8Array(await headRes.arrayBuffer());
         if (isChn2Header(headBuf)) {
@@ -173,15 +363,30 @@ export class ChunkyFile {
     if (this.pendingFullLoad) return this.pendingFullLoad;
 
     const url = this.url;
-    const p = fetchWithRetry(url, undefined, 3)
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
-        const buf = new Uint8Array(await res.arrayBuffer());
-        if (!isChn2Header(buf)) {
-          throw new Error(`Invalid CHN2 archive payload from ${url} (len=${buf.length})`);
+    const p = (async (): Promise<Uint8Array> => {
+      if (this.splitInfo) {
+        const { totalSize, partUrls } = this.splitInfo;
+        const partBuffers = await Promise.all(
+          partUrls.map(async (partUrl, idx) => {
+            const cached = this.splitPartCache?.[idx];
+            if (cached) return cached;
+            const res = await fetchWithRetry(partUrl, undefined, 3);
+            if (!res.ok) throw new Error(`Failed to fetch ${partUrl}: ${res.status}`);
+            return new Uint8Array(await res.arrayBuffer());
+          })
+        );
+        const buf = new Uint8Array(totalSize);
+        let offset = 0;
+        for (const pb of partBuffers) {
+          buf.set(pb, offset);
+          offset += pb.length;
+        }
+        if (offset !== totalSize || !isChn2Header(buf)) {
+          throw new Error(`Invalid split CHN2 archive payload from ${url} (len=${offset}/${totalSize})`);
         }
         this.fullBuffer = buf;
         this.rangeSupported = false;
+        this.splitPartCache = null;
         if (this.chunks.length === 0) {
           const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
           const fpIndex = dv.getInt32(20, true);
@@ -189,11 +394,36 @@ export class ChunkyFile {
           this.parseIndex(buf.subarray(fpIndex, fpIndex + cbIndex));
         }
         return buf;
-      })
-      .catch((err) => {
-        this.pendingFullLoad = null;
-        throw err;
-      });
+      }
+
+      const res = await fetchWithRetry(url, undefined, 3);
+      if (res.status === 404) {
+        const splitInfo = await tryLoadSplitArchiveInfo(url);
+        if (splitInfo) {
+          this.splitInfo = splitInfo;
+          this.splitPartCache = new Array<Uint8Array | null>(splitInfo.partUrls.length).fill(null);
+          this.pendingFullLoad = null;
+          return this.loadFullBuffer();
+        }
+      }
+      if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (!isChn2Header(buf)) {
+        throw new Error(`Invalid CHN2 archive payload from ${url} (len=${buf.length})`);
+      }
+      this.fullBuffer = buf;
+      this.rangeSupported = false;
+      if (this.chunks.length === 0) {
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const fpIndex = dv.getInt32(20, true);
+        const cbIndex = dv.getInt32(24, true);
+        this.parseIndex(buf.subarray(fpIndex, fpIndex + cbIndex));
+      }
+      return buf;
+    })().catch((err) => {
+      this.pendingFullLoad = null;
+      throw err;
+    });
 
     this.pendingFullLoad = p;
     return p;
@@ -305,6 +535,14 @@ export class ChunkyFile {
             if (this.fullBuffer && meta.fp + meta.cb <= this.fullBuffer.length) {
               return this.fullBuffer.subarray(meta.fp, meta.fp + meta.cb);
             }
+            if (this.splitInfo) {
+              const bytes = await this.readSplitRange(meta.fp, meta.cb, 3);
+              if (bytes) {
+                this.consecutiveRangeFailures = 0;
+                return bytes;
+              }
+              return null;
+            }
             const res = await fetchWithRetry(
               this.url!,
               {
@@ -342,6 +580,14 @@ export class ChunkyFile {
           // Single retry directly via Range before giving up on Range for the whole archive
           try {
             const retryBytes = await this.withRangeSlot(async () => {
+              if (this.splitInfo) {
+                const bytes = await this.readSplitRange(meta.fp, meta.cb, 2);
+                if (bytes) {
+                  this.consecutiveRangeFailures = 0;
+                  return bytes;
+                }
+                return null;
+              }
               const res = await fetchWithRetry(
                 this.url!,
                 {
