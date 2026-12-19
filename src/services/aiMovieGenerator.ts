@@ -1636,7 +1636,7 @@ async function requestAiMoviePlan(
 
   if (!isJson && (res.status === 404 || res.status === 405)) {
     throw new Error(
-      'AI Movie Generator requires the backend server (/api/ai/generate-movie). It cannot run on static-only hosting like GitHub Pages.'
+      'AI Movie Generator server route (/api/ai/generate-movie) is unavailable on this host.'
     );
   }
 
@@ -2744,7 +2744,7 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
 
   if (!isJson && (res.status === 404 || res.status === 405)) {
     throw new Error(
-      'AI Plot Generator requires the backend server (/api/ai/add-plot). It cannot run on static-only hosting like GitHub Pages.'
+      'AI Plot server route (/api/ai/add-plot) is unavailable on this host.'
     );
   }
 
