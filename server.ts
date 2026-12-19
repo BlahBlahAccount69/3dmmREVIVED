@@ -462,7 +462,7 @@ async function generatePlotWithFallback(movieDigest: MoviePlotDigest): Promise<s
 
   const userMessage = JSON.stringify({
     instruction:
-      'Write a clear, cohesive plot summary for this exact 3D Movie Maker movie so the viewer watching it understands what happens from start to finish.',
+      'Write a clear, cohesive, strictly factual plot summary for this exact 3D Movie Maker movie so the viewer watching it understands what happens from start to finish. NEVER invent a lone figure, person, or object in a scene where actors/props are empty (respect isEmptyScene, noActorsPresent, and scenePresenceNote).',
     movie: movieDigest,
   });
 

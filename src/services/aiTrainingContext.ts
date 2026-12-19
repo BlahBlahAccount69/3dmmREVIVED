@@ -639,6 +639,11 @@ export interface MoviePlotDigest {
       viewIndex: number;
       environment?: string;
     }>;
+    actorCount?: number;
+    propCount?: number;
+    noActorsPresent?: boolean;
+    isEmptyScene?: boolean;
+    scenePresenceNote?: string;
     actors: Array<{
       name: string;
       actions: string[];
@@ -708,6 +713,9 @@ export const PLOT_GENERATOR_SYSTEM_INSTRUCTION =
   '   - NEVER say phrases like "shifting 3D text", "moving 3D text", "floating 3D text", "shifting letters", "made of 3D text", or "primitive cubes/cylinders/shapes" — NEVER expose how a custom prop or effect was constructed! ' +
   '   - Interpret customPropAssemblies and visual3dEffects in-universe using scene context, dialogue, SFX, colors, and motion (for example: beams/lasers, walls, vehicles, furniture, Christmas/holiday objects, machines, or props), or skip purely decorative background geometry if unremarkable. ' +
   '   - Treat entries in words3D as onscreen words ONLY when they are clearly readable titles, banners, or signs (and refer to them naturally as titles, banners, or signs — NEVER as "shifting 3D text"). ' +
+  '6) EMPTY SCENES & ABSENT CHARACTERS (ZERO HALLUCINATED FIGURES): NEVER invent a "lone figure", "mysterious figure", "shadowy figure", "someone", "a person", "a silhouette", "a protagonist", or any actor/character/prop that is NOT explicitly listed in that scene! Always check actorCount, propCount, noActorsPresent, isEmptyScene, and scenePresenceNote on every scene: ' +
+  '   - If noActorsPresent is true (or actors is []), there are ZERO characters, people, or figures on screen in that scene—do NOT describe anyone standing, walking, watching, or appearing. ' +
+  '   - If isEmptyScene is true, explicitly state that the scene is completely empty/uninhabited (only showing the backdrop/setting, plus any listed audio if present), with nobody and nothing inside it! ' +
   'Write ONE cohesive, engaging, completely accurate plot summary in plain prose (no bullet points, no markdown, no "Scene 1:" labels): 2–4 sentences for short 1–3 scene movies, or 4–7 sentences for longer multi-scene movies so all key plot beats and the true ending/twist are clearly explained.';
 
 export const PLOT_RESPONSE_SCHEMA = {
@@ -715,7 +723,7 @@ export const PLOT_RESPONSE_SCHEMA = {
   properties: {
     plot: {
       type: 'STRING',
-      description: 'A cohesive, strictly accurate plot summary (2-4 sentences for short movies, 4-7 sentences for longer multi-scene movies) grounded in the actual camera backdrops, movements, custom props, 2D/3D titles, speech, and SFX, without ever mentioning "shifting 3D text" or prop construction primitives.',
+      description: 'A cohesive, strictly accurate plot summary (2-4 sentences for short movies, 4-7 sentences for longer multi-scene movies) grounded ONLY in the actual visible actors, props, backdrops, movements, 2D/3D titles, speech, and SFX. Never invent a "lone figure" or character in an empty scene, and never mention "shifting 3D text" or prop construction primitives.',
     },
   },
   required: ['plot'],

@@ -2078,19 +2078,25 @@ function summarizeEntityMotion(params: {
   keyframes: Record<number, KeyframePosition> | undefined;
   actionTimeline: Array<{ frame: number; action: string }>;
   isWorldMode: boolean;
+  totalFrames?: number;
   getBgViewAtFrame: (frame: number) => LoadedBackgroundView | null;
 }) {
+  const maxFrame =
+    params.totalFrames !== undefined && Number.isFinite(params.totalFrames)
+      ? params.totalFrames
+      : Infinity;
   const entries = Object.entries(params.keyframes || {})
     .map(([fStr, kf]) => ({ frame: Number(fStr), kf }))
-    .filter((e) => Number.isFinite(e.frame) && e.kf)
+    .filter((e) => Number.isFinite(e.frame) && e.kf && e.frame <= maxFrame)
     .sort((a, b) => a.frame - b.frame);
 
   if (entries.length === 0) {
     return {
+      isEverVisible: false,
       moves: false,
       appearsMidScene: false,
       disappearsMidScene: false,
-      movementSummary: 'stationed at default origin',
+      movementSummary: 'not visible on screen',
       rawSeries: [] as Array<{ frame: number; x: number; y: number; z: number; visible: boolean }>,
     };
   }
@@ -2133,10 +2139,18 @@ function summarizeEntityMotion(params: {
   });
 
   const visiblePoints = mapped.filter((p) => p.visible);
-  const firstPt = mapped[0];
-  const lastPt = mapped[mapped.length - 1];
-  const firstVis = visiblePoints[0] || firstPt;
-  const lastVis = visiblePoints[visiblePoints.length - 1] || lastPt;
+  if (visiblePoints.length === 0) {
+    return {
+      isEverVisible: false,
+      moves: false,
+      appearsMidScene: false,
+      disappearsMidScene: false,
+      movementSummary: 'not visible on screen',
+      rawSeries: [] as Array<{ frame: number; x: number; y: number; z: number; visible: boolean }>,
+    };
+  }
+  const firstVis = visiblePoints[0];
+  const lastVis = visiblePoints[visiblePoints.length - 1];
 
   let pathLength = 0;
   let maxDispFromStart = 0;
@@ -2231,6 +2245,7 @@ function summarizeEntityMotion(params: {
   const firstColor = mapped.find((p) => Boolean(p.color))?.color;
 
   return {
+    isEverVisible: true,
     moves,
     appearsMidScene,
     disappearsMidScene,
@@ -2257,11 +2272,9 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
     castAliases.map((entry) => [entry.actorName.toLowerCase(), entry.alias])
   );
 
-  return {
-    title: movie.title || 'Untitled Movie',
-    sceneCount: movie.scenes.length,
-    ...(castAliases.length > 0 ? { castAliases } : {}),
-    scenes: movie.scenes.map((sc, sIdx) => {
+  const visibleRawActorNames = new Set<string>();
+
+  const scenes = movie.scenes.map((sc, sIdx) => {
       const isWorldMode = sc.coordMode === 'world';
       const effectiveCuts = buildEffectiveCameraCuts(sc);
       const { isGeBlack, settingDescription } = describeSceneSetting(sc.sceneName || '', sc.bkgdCno);
@@ -2288,50 +2301,55 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
       }
       const sceneTrackers: SceneEntityPosTracker[] = [];
 
-      const actors = sc.actors.map((a) => {
-        const timeline: Array<{ frame: number; action: string }> = [];
-        const actionsSet: string[] = [];
-        if (a.actionKeyframes && Object.keys(a.actionKeyframes).length > 0) {
-          Object.entries(a.actionKeyframes)
-            .sort(([fa], [fb]) => Number(fa) - Number(fb))
-            .forEach(([fStr, v]) => {
-              const nm = (v.actionName || '').trim();
-              if (!nm) return;
-              if (!actionsSet.includes(nm)) actionsSet.push(nm);
-              timeline.push({ frame: Number(fStr), action: nm });
-            });
-        } else if (a.actionName) {
-          actionsSet.push(a.actionName);
-          timeline.push({ frame: 0, action: a.actionName });
-        }
+      const actors = sc.actors
+        .map((a) => {
+          const timeline: Array<{ frame: number; action: string }> = [];
+          const actionsSet: string[] = [];
+          if (a.actionKeyframes && Object.keys(a.actionKeyframes).length > 0) {
+            Object.entries(a.actionKeyframes)
+              .sort(([fa], [fb]) => Number(fa) - Number(fb))
+              .forEach(([fStr, v]) => {
+                const nm = (v.actionName || '').trim();
+                if (!nm) return;
+                if (!actionsSet.includes(nm)) actionsSet.push(nm);
+                timeline.push({ frame: Number(fStr), action: nm });
+              });
+          } else if (a.actionName) {
+            actionsSet.push(a.actionName);
+            timeline.push({ frame: 0, action: a.actionName });
+          }
 
-        const motion = summarizeEntityMotion({
-          keyframes: a.keyframes,
-          actionTimeline: timeline,
-          isWorldMode,
-          getBgViewAtFrame,
-        });
+          const motion = summarizeEntityMotion({
+            keyframes: a.keyframes,
+            actionTimeline: timeline,
+            isWorldMode,
+            totalFrames: sc.totalFrames,
+            getBgViewAtFrame,
+          });
+          if (!motion.isEverVisible) return null;
 
-        const resolvedAlias = aliasByActor.get((a.name || '').trim().toLowerCase());
-        const displayName = resolvedAlias ? `${resolvedAlias} (${a.name})` : a.name;
-        if (motion.rawSeries.length > 0) {
-          sceneTrackers.push({ label: displayName, series: motion.rawSeries });
-        }
+          visibleRawActorNames.add((a.name || '').trim().toLowerCase());
+          const resolvedAlias = aliasByActor.get((a.name || '').trim().toLowerCase());
+          const displayName = resolvedAlias ? `${resolvedAlias} (${a.name})` : a.name;
+          if (motion.rawSeries.length > 0) {
+            sceneTrackers.push({ label: displayName, series: motion.rawSeries });
+          }
 
-        return {
-          name: displayName,
-          actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
-          ...(motion.moves ? { moves: true } : {}),
-          ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
-          ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
-          ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
-          ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
-          ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
-          movementSummary: motion.movementSummary,
-          ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
-          ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 14) } : {}),
-        };
-      });
+          return {
+            name: displayName,
+            actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+            ...(motion.moves ? { moves: true } : {}),
+            ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
+            ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
+            ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
+            ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
+            ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
+            movementSummary: motion.movementSummary,
+            ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
+            ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 14) } : {}),
+          };
+        })
+        .filter((a): a is NonNullable<typeof a> => a !== null);
 
       interface CustomPartNode {
         label: string;
@@ -2349,69 +2367,74 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
       }
       const customPartNodes: CustomPartNode[] = [];
 
-      const props = sc.props.map((p) => {
-        const timeline: Array<{ frame: number; action: string }> = [];
-        const actionsSet: string[] = [];
-        if (p.actionKeyframes && Object.keys(p.actionKeyframes).length > 0) {
-          Object.entries(p.actionKeyframes)
-            .sort(([fa], [fb]) => Number(fa) - Number(fb))
-            .forEach(([fStr, v]) => {
-              const nm = (v.action || '').trim();
-              if (!nm) return;
-              if (!actionsSet.includes(nm)) actionsSet.push(nm);
-              timeline.push({ frame: Number(fStr), action: nm });
-            });
-        } else if (p.action) {
-          actionsSet.push(p.action);
-          timeline.push({ frame: 0, action: p.action });
-        }
+      const props = sc.props
+        .map((p) => {
+          const timeline: Array<{ frame: number; action: string }> = [];
+          const actionsSet: string[] = [];
+          if (p.actionKeyframes && Object.keys(p.actionKeyframes).length > 0) {
+            Object.entries(p.actionKeyframes)
+              .sort(([fa], [fb]) => Number(fa) - Number(fb))
+              .forEach(([fStr, v]) => {
+                const nm = (v.action || '').trim();
+                if (!nm) return;
+                if (!actionsSet.includes(nm)) actionsSet.push(nm);
+                timeline.push({ frame: Number(fStr), action: nm });
+              });
+          } else if (p.action) {
+            actionsSet.push(p.action);
+            timeline.push({ frame: 0, action: p.action });
+          }
 
-        const motion = summarizeEntityMotion({
-          keyframes: p.keyframes,
-          actionTimeline: timeline,
-          isWorldMode,
-          getBgViewAtFrame,
-        });
-        if (motion.rawSeries.length > 0) {
-          sceneTrackers.push({ label: p.name, series: motion.rawSeries });
-        }
-        const isPrimitiveShape = isPrimitiveShapePropName(p.name);
-        if (isPrimitiveShape && motion.rawSeries.length > 0) {
-          const s0 = motion.rawSeries[0];
-          const s1 = motion.rawSeries[motion.rawSeries.length - 1];
-          customPartNodes.push({
-            label: p.name,
-            kind: 'shape',
-            startX: s0.x,
-            startY: s0.y,
-            startZ: s0.z,
-            dx: s1.x - s0.x,
-            dy: s1.y - s0.y,
-            dz: s1.z - s0.z,
-            moves: motion.moves,
-            color: motion.color,
-            place: motion.startPosition?.place || 'stage',
-            movementSummary: motion.movementSummary,
+          const motion = summarizeEntityMotion({
+            keyframes: p.keyframes,
+            actionTimeline: timeline,
+            isWorldMode,
+            totalFrames: sc.totalFrames,
+            getBgViewAtFrame,
           });
-        }
+          if (!motion.isEverVisible) return null;
 
-        return {
-          name: p.name,
-          actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
-          ...(motion.moves ? { moves: true } : {}),
-          ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
-          ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
-          ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
-          ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
-          ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
-          movementSummary: motion.movementSummary,
-          ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
-          ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 12) } : {}),
-          ...(motion.scaleSummary ? { scaleSummary: motion.scaleSummary } : {}),
-          ...(motion.color ? { color: motion.color } : {}),
-          ...(isPrimitiveShape ? { isPrimitiveShape: true } : {}),
-        };
-      });
+          if (motion.rawSeries.length > 0) {
+            sceneTrackers.push({ label: p.name, series: motion.rawSeries });
+          }
+          const isPrimitiveShape = isPrimitiveShapePropName(p.name);
+          if (isPrimitiveShape && motion.rawSeries.length > 0) {
+            const s0 = motion.rawSeries[0];
+            const s1 = motion.rawSeries[motion.rawSeries.length - 1];
+            customPartNodes.push({
+              label: p.name,
+              kind: 'shape',
+              startX: s0.x,
+              startY: s0.y,
+              startZ: s0.z,
+              dx: s1.x - s0.x,
+              dy: s1.y - s0.y,
+              dz: s1.z - s0.z,
+              moves: motion.moves,
+              color: motion.color,
+              place: motion.startPosition?.place || 'stage',
+              movementSummary: motion.movementSummary,
+            });
+          }
+
+          return {
+            name: p.name,
+            actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
+            ...(motion.moves ? { moves: true } : {}),
+            ...(motion.appearsMidScene ? { appearsMidScene: true } : {}),
+            ...(motion.disappearsMidScene ? { disappearsMidScene: true } : {}),
+            ...(motion.startPosition ? { startPosition: motion.startPosition } : {}),
+            ...(motion.endPosition ? { endPosition: motion.endPosition } : {}),
+            ...(motion.distanceMoved !== undefined ? { distanceMoved: motion.distanceMoved } : {}),
+            movementSummary: motion.movementSummary,
+            ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
+            ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 12) } : {}),
+            ...(motion.scaleSummary ? { scaleSummary: motion.scaleSummary } : {}),
+            ...(motion.color ? { color: motion.color } : {}),
+            ...(isPrimitiveShape ? { isPrimitiveShape: true } : {}),
+          };
+        })
+        .filter((p): p is NonNullable<typeof p> => p !== null);
 
       const allTdtEntities = (sc.tdtTexts || []).filter((t) => Boolean((t.text || '').trim()));
       const rawTdtTextCounts = new Map<string, number>();
@@ -2449,8 +2472,10 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
             keyframes: t.keyframes,
             actionTimeline: timeline,
             isWorldMode,
+            totalFrames: sc.totalFrames,
             getBgViewAtFrame,
           });
+          if (!motion.isEverVisible) continue;
           if (motion.rawSeries.length > 0) {
             const s0 = motion.rawSeries[0];
             const s1 = motion.rawSeries[motion.rawSeries.length - 1];
@@ -2538,14 +2563,15 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         }
       }
 
-      const words3D = realWordTdtEntities.map((t) => t.text);
       const visual3dEffects = Array.from(glyphFxGroups.values()).map((g) => {
         const countPrefix = g.count > 1 ? `${g.count}x ` : '';
         const motionNote = g.summary ? ` (${g.summary})` : '';
         return `${countPrefix}custom 3D sculpted prop/FX piece "${g.text}"${motionNote} — depicts an in-universe object, beam, trim, or decoration, NOT spoken/shifting text`;
       });
 
-      const words3DDetails = realWordTdtEntities.map((t) => {
+      const words3DDetails: NonNullable<MoviePlotDigest['scenes'][number]['words3DDetails']> = [];
+      const visibleWords3D: string[] = [];
+      for (const t of realWordTdtEntities) {
         const timeline: Array<{ frame: number; action: string }> = [];
         const actionsSet: string[] = [];
         if (t.actionKeyframes && Object.keys(t.actionKeyframes).length > 0) {
@@ -2565,9 +2591,12 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
           keyframes: t.keyframes,
           actionTimeline: timeline,
           isWorldMode,
+          totalFrames: sc.totalFrames,
           getBgViewAtFrame,
         });
-        return {
+        if (!motion.isEverVisible) continue;
+        visibleWords3D.push(t.text);
+        words3DDetails.push({
           text: t.text,
           actions: actionsSet.length > 0 ? actionsSet : ['At Rest'],
           ...(motion.moves ? { moves: true } : {}),
@@ -2579,8 +2608,8 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
           movementSummary: motion.movementSummary,
           ...(motion.pathWaypoints ? { pathWaypoints: motion.pathWaypoints } : {}),
           ...(timeline.length > 1 ? { actionTimeline: timeline.slice(0, 10) } : {}),
-        };
-      });
+        });
+      }
 
       // Compute high-signal spatial proximity & approach relationships
       const spatialInteractions: string[] = [];
@@ -2648,6 +2677,7 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
       }
 
       const onscreen2dText = (sc.textBoxes || [])
+        .filter((tb) => (tb.startFrame ?? 0) <= sc.totalFrames && (tb.endFrame ?? sc.totalFrames) >= 0)
         .map((tb) => ({
           text: normalize2dTextPreserveLines(tb.text || ''),
           isScrollingCredits: Boolean(tb.isScrolling),
@@ -2657,6 +2687,20 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         .filter((tb) => tb.text.length > 0);
       const captionsAndCredits = onscreen2dText.map((tb) => tb.text);
       const soundsAndMusic = formatSceneAudiosForPlot(sc.audios || []);
+
+      const noActorsPresent = actors.length === 0;
+      const isEmptyScene =
+        actors.length === 0 &&
+        props.length === 0 &&
+        customPropAssemblies.length === 0 &&
+        visibleWords3D.length === 0 &&
+        visual3dEffects.length === 0 &&
+        onscreen2dText.length === 0;
+      const scenePresenceNote = isEmptyScene
+        ? 'COMPLETELY EMPTY SCENE: NO actors, NO people, NO figures, NO props, and NO onscreen text appear in this scene. Only the backdrop/setting is shown.'
+        : noActorsPresent
+        ? 'NO ACTORS/CHARACTERS IN THIS SCENE: ZERO people, figures, or characters appear on screen. Do NOT invent a lone figure or person.'
+        : undefined;
 
       return {
         sceneNumber: sIdx + 1,
@@ -2681,10 +2725,15 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
             ? { environment: GE_BLACK_VIEW_INFO[c.icam].label }
             : {}),
         })),
+        actorCount: actors.length,
+        propCount: props.length,
+        ...(noActorsPresent ? { noActorsPresent: true } : {}),
+        ...(isEmptyScene ? { isEmptyScene: true } : {}),
+        ...(scenePresenceNote ? { scenePresenceNote } : {}),
         actors,
         props,
         ...(customPropAssemblies.length > 0 ? { customPropAssemblies } : {}),
-        words3D,
+        words3D: visibleWords3D,
         ...(visual3dEffects.length > 0 ? { visual3dEffects } : {}),
         ...(words3DDetails.length > 0 ? { words3DDetails } : {}),
         ...(spatialInteractions.length > 0 ? { spatialInteractions } : {}),
@@ -2692,7 +2741,17 @@ export function buildMoviePlotDigest(movie: Movie): MoviePlotDigest {
         ...(onscreen2dText.length > 0 ? { onscreen2dText } : {}),
         soundsAndMusic,
       };
-    }),
+    });
+
+  const activeCastAliases = castAliases.filter((entry) =>
+    visibleRawActorNames.has(entry.actorName.toLowerCase())
+  );
+
+  return {
+    title: movie.title || 'Untitled Movie',
+    sceneCount: movie.scenes.length,
+    ...(activeCastAliases.length > 0 ? { castAliases: activeCastAliases } : {}),
+    scenes,
   };
 }
 
