@@ -83,6 +83,25 @@ function toSdkThinkingLevel(level?: 'MINIMAL' | 'LOW'): ThinkingLevel | undefine
   return undefined;
 }
 
+function isModelOverloadedOrTimedOut(msg: string): boolean {
+  return /\b(503|504|UNAVAILABLE|DEADLINE_EXCEEDED|high demand|aborted|timed?\s*out)\b/i.test(msg);
+}
+
+async function withTimeoutAbort<T>(
+  timeoutMs: number,
+  fn: (abortSignal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Gemini request timed out after ${Math.round(timeoutMs / 1000)}s`));
+  }, timeoutMs);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 let cachedUnauthDirectorResult: {
   ts: number;
   value: { directorName: string | null; source: '3dmm.com' | 'reddit.com' | 'none'; message: string };
@@ -225,16 +244,19 @@ async function generateWithFallback(
     userMusicNames,
   });
 
-  // Phase 1: Genuine Gemini Web Surfing for story-tailored MIDIs & non-voice SFX (BitMidi, VGMusic, MidiWorld, Wikimedia, Archive, Google Search)
+  // Phase 1: Genuine Gemini Web Surfing for story-tailored MIDIs & non-voice SFX (bounded total budget so movie generation never stalls)
   let surfedAudioItems: DiscoveredOnlineAudioItem[] = [];
+  const surfBudgetDeadline = Date.now() + 14000;
   for (let keyIdx = 0; keyIdx < candidateKeys.length; keyIdx++) {
+    const remainingSurfMs = surfBudgetDeadline - Date.now();
+    if (remainingSurfMs < 2500) break;
     try {
       const surfClient = createGeminiClient(candidateKeys[keyIdx]);
       surfedAudioItems = await surfWebForMovieAudio({
         prompt: trimmedPrompt,
         client: surfClient,
         modelChain: MODEL_FALLBACK_CHAIN,
-        timeoutMs: 24000,
+        timeoutMs: Math.min(12000, remainingSurfMs),
         skipMidis: skipOnlineMidis,
       });
       if (surfedAudioItems.length > 0) break;
@@ -324,20 +346,26 @@ async function generateWithFallback(
   let lastErr: unknown;
   for (let keyIdx = 0; keyIdx < candidateKeys.length; keyIdx++) {
     const client = createGeminiClient(candidateKeys[keyIdx]);
+    const overloadedModels = new Set<string>();
     for (const entry of MODEL_FALLBACK_CHAIN) {
+      if (overloadedModels.has(entry.model)) continue;
       const sdkThinking = toSdkThinkingLevel(entry.thinkingLevel);
+      const attemptTimeoutMs = /flash-lite/i.test(entry.model) ? 24000 : 20000;
       try {
-        const response = await client.models.generateContent({
-          model: entry.model,
-          contents: userMessage,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: schema,
-            maxOutputTokens: 65536,
-            ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
-          },
-        });
+        const response = await withTimeoutAbort(attemptTimeoutMs, (abortSignal) =>
+          client.models.generateContent({
+            model: entry.model,
+            contents: userMessage,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: schema,
+              maxOutputTokens: 65536,
+              abortSignal,
+              ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
+            },
+          })
+        );
         const text = response.text?.trim();
         if (!text) {
           throw new Error(`Gemini (${entry.model}) returned an empty response.`);
@@ -349,7 +377,7 @@ async function generateWithFallback(
 
         const minimumDesiredScenes = requestedSceneCount ?? 7;
         let safetyRounds = 0;
-        while (parsed.scenes.length < minimumDesiredScenes && safetyRounds < 3) {
+        while (parsed.scenes.length < minimumDesiredScenes && safetyRounds < 2) {
           safetyRounds++;
           const missing = minimumDesiredScenes - parsed.scenes.length;
           try {
@@ -364,25 +392,28 @@ async function generateWithFallback(
               instruction: `Continue this exact story seamlessly and generate AT LEAST ${missing} additional distinct scenes so total scenes reaches ${minimumDesiredScenes} or more (>6 scenes). Do NOT repeat existing scenes.`,
               catalogSummary: effectiveCatalogSummary,
             });
-            const extResp = await client.models.generateContent({
-              model: entry.model,
-              contents: extPrompt,
-              config: {
-                systemInstruction: buildSystemInstruction({
-                  prompt: trimmedPrompt,
-                  requestedSceneCount: missing,
-                  requestedActorCount,
-                  corpusExemplars,
-                  directorName,
-                  noMidis,
-                  userMusicNames,
-                }),
-                responseMimeType: 'application/json',
-                responseSchema: extSchema,
-                maxOutputTokens: 65536,
-                ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
-              },
-            });
+            const extResp = await withTimeoutAbort(16000, (abortSignal) =>
+              client.models.generateContent({
+                model: entry.model,
+                contents: extPrompt,
+                config: {
+                  systemInstruction: buildSystemInstruction({
+                    prompt: trimmedPrompt,
+                    requestedSceneCount: missing,
+                    requestedActorCount,
+                    corpusExemplars,
+                    directorName,
+                    noMidis,
+                    userMusicNames,
+                  }),
+                  responseMimeType: 'application/json',
+                  responseSchema: extSchema,
+                  maxOutputTokens: 65536,
+                  abortSignal,
+                  ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
+                },
+              })
+            );
             const extText = extResp.text?.trim();
             if (!extText) break;
             const extParsed = JSON.parse(extText);
@@ -405,6 +436,9 @@ async function generateWithFallback(
       } catch (err: unknown) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
+        if (isModelOverloadedOrTimedOut(msg)) {
+          overloadedModels.add(entry.model);
+        }
         console.warn(
           `Gemini fallback check failed [key #${keyIdx + 1}, model=${entry.model}]:`,
           msg
@@ -435,20 +469,25 @@ async function generatePlotWithFallback(movieDigest: MoviePlotDigest): Promise<s
   let lastErr: unknown;
   for (let keyIdx = 0; keyIdx < candidateKeys.length; keyIdx++) {
     const client = createGeminiClient(candidateKeys[keyIdx]);
+    const overloadedModels = new Set<string>();
     for (const entry of MODEL_FALLBACK_CHAIN) {
+      if (overloadedModels.has(entry.model)) continue;
       const sdkThinking = toSdkThinkingLevel(entry.thinkingLevel);
       try {
-        const response = await client.models.generateContent({
-          model: entry.model,
-          contents: userMessage,
-          config: {
-            systemInstruction: PLOT_GENERATOR_SYSTEM_INSTRUCTION,
-            responseMimeType: 'application/json',
-            responseSchema: PLOT_RESPONSE_SCHEMA as unknown as Schema,
-            maxOutputTokens: 2048,
-            ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
-          },
-        });
+        const response = await withTimeoutAbort(16000, (abortSignal) =>
+          client.models.generateContent({
+            model: entry.model,
+            contents: userMessage,
+            config: {
+              systemInstruction: PLOT_GENERATOR_SYSTEM_INSTRUCTION,
+              responseMimeType: 'application/json',
+              responseSchema: PLOT_RESPONSE_SCHEMA as unknown as Schema,
+              maxOutputTokens: 2048,
+              abortSignal,
+              ...(sdkThinking ? { thinkingConfig: { thinkingLevel: sdkThinking } } : {}),
+            },
+          })
+        );
         const text = response.text?.trim();
         if (!text) {
           throw new Error(`Gemini (${entry.model}) returned an empty plot response.`);
@@ -461,7 +500,11 @@ async function generatePlotWithFallback(movieDigest: MoviePlotDigest): Promise<s
         return cleanPlot;
       } catch (err: unknown) {
         lastErr = err;
-        console.warn(`Gemini plot generation failed [key #${keyIdx + 1}, model=${entry.model}]:`, err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isModelOverloadedOrTimedOut(msg)) {
+          overloadedModels.add(entry.model);
+        }
+        console.warn(`Gemini plot generation failed [key #${keyIdx + 1}, model=${entry.model}]:`, msg);
       }
     }
   }

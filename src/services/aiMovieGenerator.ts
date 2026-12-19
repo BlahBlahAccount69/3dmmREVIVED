@@ -1634,6 +1634,12 @@ async function requestAiMoviePlan(
     };
   }
 
+  if (!isJson && (res.status === 404 || res.status === 405)) {
+    throw new Error(
+      'AI Movie Generator requires the backend server (/api/ai/generate-movie). It cannot run on static-only hosting like GitHub Pages.'
+    );
+  }
+
   throw new Error(
     payload.error ||
       `AI Movie Generator server request failed (${res.status}${isJson ? '' : ', unexpected response'}).`
@@ -2734,6 +2740,12 @@ export async function generatePlotForMovie(movie: Movie): Promise<string> {
     : {};
   if (res.ok && payload.plot && payload.plot.trim()) {
     return payload.plot.trim();
+  }
+
+  if (!isJson && (res.status === 404 || res.status === 405)) {
+    throw new Error(
+      'AI Plot Generator requires the backend server (/api/ai/add-plot). It cannot run on static-only hosting like GitHub Pages.'
+    );
   }
 
   throw new Error(

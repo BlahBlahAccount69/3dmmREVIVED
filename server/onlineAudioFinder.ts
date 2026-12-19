@@ -998,11 +998,16 @@ export async function surfWebForMovieAudio(options: {
   ];
   const toolConfig: ToolConfig = { includeServerSideToolInvocations: true };
 
-  // Prefer gemini-4-hydrogen first for multi-tool web surfing when present in chain, falling back across chain
+  // Prefer gemini-4-hydrogen first for multi-tool web surfing when present in chain, deduplicating identical model names
+  const seenModelNames = new Set<string>();
   const orderedModels = [
     ...modelChain.filter((m) => /gemini-4/i.test(m.model)),
     ...modelChain.filter((m) => !/gemini-4/i.test(m.model)),
-  ];
+  ].filter((m) => {
+    if (seenModelNames.has(m.model)) return false;
+    seenModelNames.add(m.model);
+    return true;
+  });
 
   const executeToolCall = async (name: string, args: Record<string, unknown>) => {
     if (name === 'search_midi_sites') {
@@ -1117,18 +1122,24 @@ export async function surfWebForMovieAudio(options: {
         const remainingMs = timeoutMs - (Date.now() - startedAt);
         if (remainingMs < 2500) break;
 
-        const resp = await Promise.race([
-          client.models.generateContent({
+        const roundTimeoutMs = Math.min(remainingMs, 8000);
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), roundTimeoutMs);
+        let resp;
+        try {
+          resp = await client.models.generateContent({
             model: entry.model,
             contents,
             config: {
               tools,
               toolConfig,
               maxOutputTokens: 2048,
+              abortSignal: ac.signal,
             },
-          }),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), Math.min(remainingMs, 11000))),
-        ]);
+          });
+        } finally {
+          clearTimeout(timer);
+        }
 
         if (!resp) break;
 
